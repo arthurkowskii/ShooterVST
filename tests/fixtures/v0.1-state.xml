@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<shooterKit schema="1">
+  <PARAM id="gainDb" value="0.0"/>
+  <PARAM id="holdRepeat" value="0.0"/>
+  <PARAM id="repeatRate" value="12.5"/>
+  <PLAYLISTS version="1">
+    <PLAYLIST index="0">
+      <FILE path="/__SHOOTER_V1_FIXTURE__/FIXTURE.wav"/>
+    </PLAYLIST>
+    <PLAYLIST index="1"/>
+    <PLAYLIST index="2"/>
+    <PLAYLIST index="3">
+      <FILE path="/__SHOOTER_V1_FIXTURE__/MISSING.wav"/>
+    </PLAYLIST>
+  </PLAYLISTS>
+</shooterKit>
