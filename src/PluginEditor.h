@@ -15,18 +15,58 @@ namespace shooter
 
 class ShooterAudioProcessorEditor;
 
-/** Stereo waveform with draggable, labelled Start / End trim handles.
+/** Shared native finish: light cast panels, satin caps with a visible sweep,
+    and no tick marks. Bipolar controls get a centre reference. */
+class ShooterLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    ShooterLookAndFeel();
 
-    Handles are only offered for a single selected entry. Dragging never touches
-    the store: the panel commits one handle on mouse-up, so a gesture cannot
-    create unbounded snapshots.
+    juce::Font getTextButtonFont (juce::TextButton&, int buttonHeight) override;
+    juce::Font getPopupMenuFont() override;
+
+    void drawRotarySlider (juce::Graphics&, int x, int y, int width, int height,
+                           float sliderPosProportional, float rotaryStartAngle,
+                           float rotaryEndAngle, juce::Slider&) override;
+    void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour&,
+                               bool shouldDrawButtonAsHighlighted,
+                               bool shouldDrawButtonAsDown) override;
+    void drawButtonText (juce::Graphics&, juce::TextButton&,
+                         bool shouldDrawButtonAsHighlighted,
+                         bool shouldDrawButtonAsDown) override;
+    void drawComboBox (juce::Graphics&, int width, int height, bool isButtonDown,
+                       int buttonX, int buttonY, int buttonW, int buttonH,
+                       juce::ComboBox&) override;
+    void positionComboBoxText (juce::ComboBox&, juce::Label&) override;
+};
+
+/** One decoded row in the multi-selection waveform stack. Error rows carry no
+    sample and no file name: only the decoder message, matching the approved
+    prototype. */
+struct WaveformMultiEntry
+{
+    std::shared_ptr<const Sample> sample;
+    EditSettings edit;
+    juce::String error;
+    bool primary = false;
+};
+
+/** Waveform plot plus one shared time ruler directly underneath.
+
+    A single selection draws the stereo waveform and both trim handles. A
+    multiple selection draws a scrollable stack of mono waveforms on a common
+    time scale, with no file names and no trim handles. The plot and ruler
+    bounds are independent of the selection mode so the sample editor never
+    changes height between single and multiple selections.
 */
 class WaveformDisplay : public juce::Component
 {
 public:
     WaveformDisplay();
 
-    void setContent (std::shared_ptr<const Sample> sample, const EditSettings* edit, int selectionCount);
+    void setContent (std::shared_ptr<const Sample> sample, const EditSettings* edit,
+                     int selectionCount);
+    void setMultiContent (std::vector<WaveformMultiEntry> entries, int selectionCount);
     void setEmptyMessage (juce::String message);
 
     void paint (juce::Graphics&) override;
@@ -35,6 +75,15 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
+    /** Geometry is public to the native layout tests: the editor must not
+        resize when the selection changes, and the ruler must stay adjacent. */
+    juce::Rectangle<int> getPlotBounds() const;
+    juce::Rectangle<int> getRulerBounds() const;
+    int getVisibleTrimHandleCount() const noexcept;
+    int getMultiRowCount() const noexcept { return (int) multiEntries.size(); }
+    int getRulerLabelCount() const noexcept;
 
     std::function<void (double start, double end)> onTrimPreview;
     std::function<void (EditField handle, double value)> onTrimCommit;
@@ -42,11 +91,23 @@ public:
 private:
     enum class Handle { none, start, end };
 
+    struct MultiRow
+    {
+        WaveformMultiEntry entry;
+        std::vector<juce::Range<float>> peaks;
+    };
+
     void rebuildPeaks();
-    juce::Rectangle<float> getWaveBounds() const;
-    float xForValue (double value, juce::Rectangle<float> wave) const;
-    double valueForX (float x, juce::Rectangle<float> wave) const;
+    void rebuildMultiPeaks();
+    void drawSingle (juce::Graphics&, juce::Rectangle<float> plot);
+    void drawMulti (juce::Graphics&, juce::Rectangle<float> plot);
+    void drawRuler (juce::Graphics&);
+    void drawChannel (juce::Graphics&, const std::vector<juce::Range<float>>& peaks,
+                      juce::Rectangle<float> area);
+    float xForValue (double value, juce::Rectangle<float> plot) const;
+    double valueForX (float x, juce::Rectangle<float> plot) const;
     Handle hitHandle (juce::Point<float> position) const;
+    double durationSeconds() const;
 
     std::shared_ptr<const Sample> sample;
     EditSettings edit;
@@ -56,6 +117,8 @@ private:
 
     std::vector<juce::Range<float>> peaksLeft;
     std::vector<juce::Range<float>> peaksRight;
+    std::vector<MultiRow> multiEntries;
+    int multiScroll = 0;
 
     Handle draggedHandle = Handle::none;
     double dragStart = 0.0;
@@ -63,13 +126,9 @@ private:
     bool mouseOverHandle = false;
 };
 
-/** One horizontally scrolling playlist lane with its own volume/pan mixer row.
-
-    The lane whose FX chain is shown in the bottom device strip carries an
-    explicit `FX` badge and an outline, so the association between the top lane
-    and the bottom rack is never colour-only. Any click on the lane surface
-    (header, empty body or sample row) makes that lane the one the strip edits.
-*/
+/** One playlist window in the deck. The header carries the active marker, the
+    title and the engine's actual sequence mode. The row lead glyph swaps from a
+    waveform to ">" for a selected entry, so selection is never colour-only. */
 class PlaylistLane : public juce::Component,
                      public juce::FileDragAndDropTarget
 {
@@ -77,24 +136,34 @@ public:
     PlaylistLane (int playlistIndex, ShooterAudioProcessorEditor& owner);
     ~PlaylistLane() override = default;
 
-    static constexpr int preferredWidth = 156;
-    static constexpr int rowHeight = 22;
-    static constexpr int headerHeight = 34;
-    static constexpr int footerHeight = 26;
-    static constexpr int mixHeight = 30;
+    static constexpr int preferredWidth = 168;
+    static constexpr int rowHeight = 24;
+    static constexpr int headerHeight = 40;
+    static constexpr int footerHeight = 24;
+    static constexpr int mixHeight = 52;
 
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
+    /** Backspace or Delete removes the one explicitly selected entry of this
+        lane. Modified keys are left to the host, and a key that merely bubbled
+        up from a focused child control is ignored. Consumed even when it is a
+        safe no-op, so the host cannot act on a Delete aimed at the list. */
+    bool keyPressed (const juce::KeyPress&) override;
+
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
     void fileDragEnter (const juce::StringArray&, int, int) override;
     void fileDragExit (const juce::StringArray&) override;
-    void filesDropped (const juce::StringArray& files, int x, int y) override;
+    void filesDropped (const juce::StringArray& files, int, int) override;
 
     void refresh();
     int getPlaylistIndex() const noexcept { return index; }
+
+    /** ">" for a selected row, "wave" otherwise. Paint and the UI tests share
+        this so the non-colour selection cue is proven rather than assumed. */
+    juce::String getRowLeadingGlyph (int row) const;
 
     /** Text of the ownership badge painted on this lane: "FX" when it owns the
         bottom strip, empty otherwise. Paint and the UI tests share this so the
@@ -119,8 +188,8 @@ private:
     int scrollOffset = 0;
     bool dragOver = false;
     bool updatingMix = false;
-    juce::TextButton addButton { "+" };
-    juce::TextButton clearButton { "CLEAR" };
+    juce::TextButton addButton { "+ Add" };
+    juce::TextButton clearButton { "Clear" };
     juce::Slider volumeSlider;
     juce::Slider panSlider;
     juce::Label volumeLabel;
@@ -132,14 +201,9 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PlaylistLane)
 };
 
-/** One insert device in the bottom strip, laid out like a compact hardware
-    device rather than a row: title bar with the effect name and its own
-    bypass / reorder / remove controls, then the effect's knobs inline.
-
-    The card owns no DSP state. Every control writes through PlaylistStore with
-    the slot id that was allocated when the slot was created, so reordering
-    never moves filter memory into a different effect.
-*/
+/** One insert device, laid out as a satin module with a smoked display plate.
+    The rail keeps the real bypass / reorder / remove controls; there is no
+    inert drag grip. */
 class FxDeviceCard : public juce::Component
 {
 public:
@@ -150,7 +214,6 @@ public:
     static constexpr int wideWidth = 324;
     static constexpr int addWidth = 152;
 
-    /** Width needed to lay every parameter out without clipping. */
     static int getWidthForType (EffectType type);
 
     void paint (juce::Graphics&) override;
@@ -173,6 +236,7 @@ public:
 
     juce::Rectangle<int> getHeaderBounds() const;
     juce::Rectangle<int> getParamBounds (int index) const;
+    juce::Rectangle<int> getPlateBounds() const;
 
 private:
     void updateValueText();
@@ -227,11 +291,8 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FxAddCard)
 };
 
-/** Full-width bottom strip: a compact read-only label naming the lane whose
-    chain is shown, that lane's devices in signal order, and the add card at the
-    end. The lane is chosen by clicking it above; this strip has no selector of
-    its own. Scrolls horizontally, never squeezes a card's controls.
-*/
+/** Full-width bottom rack. The lane name in the header is the only selector;
+    cards scroll horizontally and never squeeze their controls. */
 class FxChainStrip : public juce::Component
 {
 public:
@@ -240,20 +301,14 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    /** Re-syncs cards with the store for the active playlist (ids, types and
-        order). Existing cards are kept when their slot still exists, so a
-        value edit never destroys the control the user is dragging. */
     void refresh();
     int getActivePlaylist() const noexcept { return activePlaylist; }
 
-    /** The compact header text, e.g. "FX CHAIN / KICK". Read-only cue, never a
-        control; the UI tests assert it follows the clicked lane. */
+    /** Read-only cue, e.g. "FX CHAIN / TRANSIENT". The editor tests assert it
+        follows the clicked lane. */
     juce::String getHeaderTitleText() const;
 
     void revealSlot (int slotId);
-
-    /** Frees cards that were detached because their slot was removed. Only the
-        editor timer calls this, never a card's own click handler. */
     void collectRetired();
 
     int getNumCards() const noexcept { return (int) cards.size(); }
@@ -285,7 +340,8 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FxChainStrip)
 };
 
-/** Compact header preset browser independent of the host. */
+/** Kit-bar preset browser: one Presets menu, one current-preset label and a
+    status line. Recall and save still go through the existing library. */
 class PresetBar : public juce::Component
 {
 public:
@@ -302,18 +358,16 @@ public:
     std::function<void()> onRefresh;
 
 private:
+    void showMenu();
+
     juce::Array<PresetInfo> entries;
-    juce::ComboBox combo;
-    juce::TextButton saveButton { "SAVE AS" };
-    juce::TextButton loadButton { "LOAD" };
-    juce::TextButton refreshButton { "REFRESH" };
-    juce::Label caption;
+    juce::TextButton presetsButton { "Presets" };
+    juce::Label presetLabel;
     juce::Label status;
     bool statusIsError = false;
 };
 
-/** The horizontally scrolled kit: playlist lanes only. Insert chains live in
-    the full-width bottom strip, never in a column under a lane. */
+/** Horizontally scrolled deck of playlist windows. */
 class LaneStrip : public juce::Component
 {
 public:
@@ -346,34 +400,43 @@ private:
     ShooterAudioProcessorEditor& owner;
     std::vector<std::unique_ptr<PlaylistLane>> lanes;
     AddTile addTile;
-    int laneHeight = 260;
+    int laneHeight = 204;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LaneStrip)
 };
 
-/** Lower editor: waveform + trim handles on the left, parameters on the right.
-
-    Values that differ across a multi-selection are written as "MIXED" text,
-    never communicated by colour alone. Batch edits pass only the parameter the
-    user touched to PlaylistStore::applyEdit.
-*/
+/** Sample island: eyebrow and file name, waveform with its own ruler, and the
+    real entry controls. Values that differ across a multi-selection read
+    "MIXED" in text. */
 class SampleEditorPanel : public juce::Component,
                           private juce::Timer
 {
 public:
-    SampleEditorPanel (PlaylistStore& store);
+    explicit SampleEditorPanel (PlaylistStore& store);
     ~SampleEditorPanel() override = default;
 
-    void setSelection (const std::vector<EntryRef>& refs);
+    void setSelection (const std::vector<EntryRef>& refs, EntryRef primary);
     void paint (juce::Graphics&) override;
     void resized() override;
 
     std::function<void (EditField, double)> onEdit;
+    std::function<void (double)> onNextTransient;
+
+    juce::TextButton& getNextTransientButton() noexcept { return transientTool.button; }
+    juce::Slider& getTransientSensitivitySlider() noexcept { return transientTool.sensitivity; }
+    juce::Label& getTransientSensitivityValueLabel() noexcept { return transientTool.value; }
+    juce::Label& getTransientTitleLabel() noexcept { return transientTool.title; }
+    double getTransientSensitivity() const noexcept { return transientTool.sensitivity.getValue(); }
+
+    WaveformDisplay& getWaveform() noexcept { return waveform; }
+    juce::Label& getSelectionLabel() noexcept { return selectionLabel; }
 
 private:
     void timerCallback() override;
     void queueEdit (EditField field, double value);
     void commitToggle (EditField field, double value);
+    void nextTransientClicked();
+    void updateTransientSensitivityText();
     void refreshFromSelection();
     const PlaylistEntry* entryFor (EntryRef ref) const;
 
@@ -386,28 +449,69 @@ private:
         bool isToggle = false;
     };
 
+    struct TransientTool
+    {
+        juce::Label title;
+        juce::TextButton button { "NEXT" };
+        juce::Slider sensitivity;
+        juce::Label value;
+    };
+
     PlaylistStore& store;
     std::vector<EntryRef> selection;
+    EntryRef primaryRef;
 
     WaveformDisplay waveform;
+    TransientTool transientTool;
+
+    static constexpr double defaultTransientSensitivity = 0.5;
 
     FieldWidgets tune;
     FieldWidgets reverse;
     FieldWidgets pan;
     FieldWidgets level;
-    FieldWidgets invert;
     FieldWidgets swap;
-    std::array<FieldWidgets*, 6> fields;
+    std::array<FieldWidgets*, 5> fields;
 
     juce::Label selectionLabel;
-    juce::Label mixedLabel;
     juce::Label hintLabel;
+    juce::Rectangle<int> topControlsBounds;
+    juce::Rectangle<int> bottomControlsBounds;
 
     std::array<double, 8> pendingValues {};
     std::array<bool, 8> pendingSet {};
     bool sliderDragging = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SampleEditorPanel)
+};
+
+/** Cadence island: the real repeat-rate parameter as one large rotary, and the
+    real hold-repeat toggle. It belongs to the kit, not to the sample editor. */
+class CadencePanel : public juce::Component
+{
+public:
+    explicit CadencePanel (ShooterAudioProcessor& processor);
+    ~CadencePanel() override = default;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void refresh();
+
+    juce::Slider& getRateSlider() noexcept { return rate; }
+    juce::TextButton& getHoldButton() noexcept { return hold; }
+
+private:
+    void updateHoldText();
+
+    juce::Slider rate;
+    juce::TextButton hold;
+    juce::Label title;
+    juce::Label value;
+    juce::Label note;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> holdAttachment;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CadencePanel)
 };
 
 class ShooterAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -423,6 +527,13 @@ public:
     // Lane interaction (called by PlaylistLane).
     void laneClicked (int playlist, int row, juce::ModifierKeys modifiers);
     void clearSelection();
+
+    /** Removes the single selected entry of `playlist` from that playlist only.
+        The file on disk, every other entry and every other playlist stay
+        untouched. A multi-selection, a selection in another lane or a stale row
+        is a safe no-op returning false. */
+    bool removeSelectedSample (int playlist);
+
     void promptAddFiles (int playlist);
     void promptClearPlaylist (int playlist);
     void promptAddCustomPlaylist();
@@ -445,28 +556,27 @@ public:
     int getSelectedRackPlaylist() const noexcept { return selectedRackPlaylist; }
     int getSelectedRackSlot() const noexcept { return selectedRackSlot; }
 
-    /** Appends one effect to the active lane, selects it and reveals it.
-        Returns false when the chain is full or the lane is invalid. */
     bool addEffectToActivePlaylist (EffectType type);
 
     // Deterministic selection for the headless snapshot tool / QA.
     void selectEntriesForSnapshot (const std::vector<EntryRef>& refs);
     void selectRackSlotForSnapshot (int playlist, int slotId);
 
-    /** The lane component for a playlist, or nullptr. QA and the snapshot tool
-        use it to send a real mouse event through PlaylistLane::mouseDown, so the
-        click routing itself is exercised rather than a setter. */
     PlaylistLane* getLaneForPlaylist (int playlist) const;
 
     bool isEntrySelected (EntryRef ref) const { return selection.contains (ref); }
 
     PlaylistStore& getStore() noexcept { return store; }
     FxChainStrip& getFxChain() noexcept { return fxChain; }
+    SampleEditorPanel& getSampleEditor() noexcept { return sampleEditor; }
+    CadencePanel& getCadence() noexcept { return cadencePanel; }
 
     juce::Rectangle<int> getPlaylistAreaBounds() const { return laneViewport.getBounds(); }
     juce::Rectangle<int> getSampleEditorBounds() const { return sampleEditor.getBounds(); }
+    juce::Rectangle<int> getCadenceBounds() const { return cadencePanel.getBounds(); }
     juce::Rectangle<int> getFxChainBounds() const { return fxChain.getBounds(); }
     juce::Rectangle<int> getFooterBounds() const { return footerLabel.getBounds(); }
+    juce::Rectangle<int> getContextBounds() const { return contextBounds; }
 
 private:
     void timerCallback() override;
@@ -476,37 +586,42 @@ private:
     void updateHeaderState();
     void resolveActivePlaylist();
     void applySelectionEdit (EditField field, double value);
+    void applyNextTransient (double sensitivity);
     std::vector<int> laneRowCounts() const;
     std::vector<EntryRef> selectedRefs() const;
     juce::String structureSignature() const;
+    void showPlaylistsMenu();
     void showNameDialog (const juce::String& title, const juce::String& initial,
                          std::function<void (const juce::String&)> onAccept);
     void refreshPresetList();
     void promptSavePreset();
     void loadPresetFile (const juce::File& file);
+    void updateGainValue();
 
     ShooterAudioProcessor& processor;
     PlaylistStore& store;
-    juce::LookAndFeel_V4 lookAndFeel;
+    ShooterLookAndFeel lookAndFeel;
 
     SelectionModel selection;
     juce::Viewport laneViewport;
     std::unique_ptr<LaneStrip> laneStrip;
 
     SampleEditorPanel sampleEditor;
+    CadencePanel cadencePanel;
     FxChainStrip fxChain;
     PresetBar presetBar;
 
-    juce::TextButton repeatButton { "Hold: Repeat" };
-    juce::Slider rateSlider;
+    juce::TextButton playlistsButton { "Playlists" };
     juce::Slider gainSlider;
-    juce::Label rateLabel;
     juce::Label gainLabel;
+    juce::Label gainValue;
     juce::Label footerLabel;
 
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> repeatAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gainAttachment;
+
+    juce::Rectangle<int> frameBounds;
+    juce::Rectangle<int> contextBounds;
+    juce::String contextSelectionText;
 
     juce::String lastStructure;
     int lastPlaylistCount = 0;

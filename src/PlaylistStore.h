@@ -96,6 +96,34 @@ public:
     */
     bool applyEdit (const std::vector<EntryRef>& refs, EditField field, double value);
 
+    /** Finds the next detected transient after the entry's current Start and
+        strictly before its End.
+
+        `sensitivity` is the editor-local tool setting, normalized to 0..1.
+        0.5 reproduces the historical 0.3.3 detector exactly; higher values
+        lower the detector gates and select weaker attacks. Non-finite and
+        out-of-range values are sanitized. The search never wraps and never
+        reads or writes End or any other setting.
+
+        Returns false and leaves `nextStart` untouched when the entry has no
+        decoded sample, when no onset exists in that range, or when the onset
+        would not advance Start. Message thread only: onsets are cached per
+        (decoded Sample, sensitivity level), so repeated taps are a binary
+        search, not a rescan. Changing sensitivity never edits Start or touches
+        published playback state by itself.
+    */
+    bool findNextTransientStart (EntryRef ref, double sensitivity, double& nextStart);
+
+    /** Number of full PCM analyses performed by findNextTransientStart(). Used
+        by the tests to prove the cache prevents repeated scanning. */
+    int getTransientAnalysisCount() const noexcept { return transientAnalysisCount; }
+
+    /** Number of cached onset lists. Capped by maxTransientCacheEntries. */
+    int getTransientCacheSize() const noexcept { return (int) transientOnsets.size(); }
+
+    /** Upper bound on the number of cached onset lists. */
+    int getTransientCacheCapacity() const noexcept { return maxTransientCacheEntries; }
+
     // Lane mixer. Neutral values are 0 dB and centre (unity, no extra gain).
     float getPlaylistVolumeDb (int playlist) const;
     float getPlaylistPan (int playlist) const;
@@ -169,6 +197,37 @@ private:
     // voice pointers valid without reference counting on the audio thread.
     // Entries that reference the same path share one decoded Sample.
     std::map<juce::String, std::shared_ptr<const Sample>> sampleCache;
+
+    struct TransientCacheKey
+    {
+        const Sample* sample = nullptr;
+        int level = 0;
+
+        bool operator< (const TransientCacheKey& other) const noexcept
+        {
+            return sample != other.sample
+                       ? std::less<const Sample*>() (sample, other.sample)
+                       : level < other.level;
+        }
+    };
+
+    struct TransientCacheEntry
+    {
+        std::vector<int> onsetFrames;
+        juce::uint64 lastUse = 0;
+    };
+
+    void evictOldestTransientCacheEntry();
+
+    // Onset lists keyed by the decoded Sample and the quantized sensitivity
+    // level. Samples are immutable and outlive the store, so a raw key is
+    // stable. The level dimension makes a cached response valid for exactly one
+    // detector setting. Only the message thread touches this; the audio
+    // callback never analyses or looks it up.
+    static constexpr int maxTransientCacheEntries = 48;
+    std::map<TransientCacheKey, TransientCacheEntry> transientOnsets;
+    juce::uint64 transientCacheClock = 0;
+    int transientAnalysisCount = 0;
 };
 
 } // namespace shooter

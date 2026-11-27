@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ShooterVST VERSION 0.3.2 LANGUAGES C CXX)
+project(ShooterVST VERSION 0.3.6 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,7 @@ add_library(shooter_core STATIC
     src/PlaylistStore.cpp
     src/PresetLibrary.cpp
     src/Processor.cpp
+    src/TransientDetector.cpp
     src/PluginEditor.cpp)
 
 target_include_directories(shooter_core PUBLIC src)

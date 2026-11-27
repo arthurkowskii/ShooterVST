@@ -4,6 +4,7 @@
 #include "PresetLibrary.h"
 #include "Processor.h"
 #include "Selection.h"
+#include "TransientDetector.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -93,6 +94,71 @@ juce::File makeRampWav (const juce::File& dir, const juce::String& name, int fra
     for (int i = 0; i < frames; ++i)
         buffer.setSample (0, i, 0.1f + 0.2f * (float) i / (float) juce::jmax (1, frames - 1));
 
+    writer->writeFromAudioSampleBuffer (buffer, 0, frames);
+    writer->flush();
+    return file;
+}
+
+/** One synthetic hit for detector fixtures. channel < 0 means every channel. */
+struct OnsetSpec
+{
+    int frame = 0;
+    float amplitude = 1.0f;
+    int channel = -1;
+};
+
+/** A decaying cosine burst: the first sample is the peak, so the exact onset is
+    the specified frame and a half-peak refinement has an unambiguous answer. */
+juce::AudioBuffer<float> makeOnsetBuffer (int channels, int frames,
+                                          const std::vector<OnsetSpec>& onsets,
+                                          int decayFrames = 480)
+{
+    juce::AudioBuffer<float> buffer (channels, frames);
+    buffer.clear();
+
+    for (const auto& onset : onsets)
+    {
+        if (onset.frame < 0 || onset.frame >= frames)
+            continue;
+
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            if (onset.channel >= 0 && channel != onset.channel)
+                continue;
+
+            for (int i = 0; i < decayFrames && onset.frame + i < frames; ++i)
+                buffer.setSample (channel, onset.frame + i,
+                                  onset.amplitude
+                                      * std::exp (-6.0f * (float) i / (float) decayFrames)
+                                      * std::cos (0.35f * (float) i));
+        }
+    }
+
+    return buffer;
+}
+
+juce::File makeTransientWav (const juce::File& dir, const juce::String& name,
+                             double sampleRate, int frames, int channels,
+                             const std::vector<OnsetSpec>& onsets, int decayFrames = 480)
+{
+    juce::WavAudioFormat wav;
+    auto file = dir.getChildFile (name);
+    file.deleteFile();
+
+    std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
+
+    if (stream == nullptr)
+        return {};
+
+    std::unique_ptr<juce::AudioFormatWriter> writer (
+        wav.createWriterFor (stream.get(), sampleRate, (unsigned int) channels, 24, {}, 0));
+
+    if (writer == nullptr)
+        return {};
+
+    stream.release();
+
+    auto buffer = makeOnsetBuffer (channels, frames, onsets, decayFrames);
     writer->writeFromAudioSampleBuffer (buffer, 0, frames);
     writer->flush();
     return file;
@@ -202,7 +268,7 @@ std::vector<int> onsetPositions (const std::vector<float>& audio, float threshol
     return positions;
 }
 
-void checkNear (float actual, float expected, int line, float tolerance = 1.0e-4f)
+void checkNear (int line, float actual, float expected, float tolerance = 1.0e-4f)
 {
     ++checks;
 
@@ -213,7 +279,7 @@ void checkNear (float actual, float expected, int line, float tolerance = 1.0e-4
     }
 }
 
-#define CHECK_NEAR(actual, expected) checkNear ((actual), (expected), __LINE__)
+#define CHECK_NEAR(...) checkNear (__LINE__, __VA_ARGS__)
 
 void testSimultaneousTrigger (const juce::File& dir)
 {
@@ -533,8 +599,8 @@ void testReverse (const juce::File& dir)
     reversed.reverse = true;
     engine.setPlaylist (0, makeSnapshot ({ reversed }));
     auto audio = render (engine, 100, {});
-    checkNear (audio.left[0], 0.3f, __LINE__, 1.0e-3f);
-    checkNear (audio.left[99], 0.1f, __LINE__, 1.0e-3f);
+    CHECK_NEAR (audio.left[0], 0.3f, 1.0e-3f);
+    CHECK_NEAR (audio.left[99], 0.1f, 1.0e-3f);
 }
 
 void testTrim (const juce::File& dir)
@@ -1753,6 +1819,32 @@ ShooterAudioProcessorEditor* makeEditor (ShooterAudioProcessor& processor,
     return editor;
 }
 
+/** True when any button or label in the subtree contains `text`. Used to prove
+    a removed control is really gone from the live editor, not just unlinked. */
+bool componentTextContains (juce::Component& parent, const juce::String& text)
+{
+    for (int i = 0; i < parent.getNumChildComponents(); ++i)
+    {
+        auto* child = parent.getChildComponent (i);
+
+        if (child == nullptr)
+            continue;
+
+        if (auto* button = dynamic_cast<juce::TextButton*> (child))
+            if (button->getButtonText().containsIgnoreCase (text))
+                return true;
+
+        if (auto* label = dynamic_cast<juce::Label*> (child))
+            if (label->getText().containsIgnoreCase (text))
+                return true;
+
+        if (componentTextContains (*child, text))
+            return true;
+    }
+
+    return false;
+}
+
 /** The event a real click at that local point of the component produces. */
 juce::MouseEvent makeClickEvent (juce::Component& target, juce::Point<int> position,
                                  juce::ModifierKeys modifiers)
@@ -1786,7 +1878,605 @@ juce::Point<int> laneRowPoint (int row)
     return { 60, PlaylistLane::headerHeight + row * PlaylistLane::rowHeight
                     + PlaylistLane::rowHeight / 2 };
 }
+
+/** Sends the key through PlaylistLane::keyPressed, the handler a focused lane
+    reaches. Returns the handler's consumed flag. */
+bool pressLaneKey (ShooterAudioProcessorEditor& editor, int playlist, int keyCode,
+                   juce::ModifierKeys modifiers = {})
+{
+    auto* lane = editor.getLaneForPlaylist (playlist);
+
+    if (lane == nullptr)
+        return false;
+
+    return lane->keyPressed (juce::KeyPress (keyCode, modifiers, 0));
+}
 } // namespace
+
+//==============================================================================
+// Transient detection: source-channel analysis, gating, spacing and the
+// Next Transient edit path.
+
+void testTransientDetectorKnownOnsets()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 96000; // 2 s
+    const std::vector<OnsetSpec> onsets = {
+        { 4800, 0.8f },    // 0.100 s
+        { 16800, 0.4f },   // 0.350 s
+        { 28800, 0.2f },   // 0.600 s
+        { 57600, 0.05f }   // 1.200 s
+    };
+
+    const auto analysis = analyseTransients (makeOnsetBuffer (1, frames, onsets), sampleRate);
+
+    // 2.5 ms hop at 48 kHz = 120 samples; the whole buffer is scanned once.
+    CHECK (analysis.framesAnalysed == (frames + 119) / 120);
+    CHECK (analysis.onsetFrames.size() == onsets.size());
+
+    for (size_t i = 0; i < juce::jmin (analysis.onsetFrames.size(), onsets.size()); ++i)
+        CHECK (analysis.onsetFrames[i] == onsets[i].frame);
+}
+
+void testTransientDetectorGates()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 96000;
+
+    juce::AudioBuffer<float> silence (1, frames);
+    silence.clear();
+    CHECK (analyseTransients (silence, sampleRate).onsetFrames.empty());
+
+    // ~-70 dBFS dither: below the -60 dBFS absolute gate.
+    juce::AudioBuffer<float> dither (1, frames);
+
+    for (int i = 0; i < frames; ++i)
+        dither.setSample (0, i, 1.0e-4f * (float) ((i % 7) - 3));
+
+    CHECK (analyseTransients (dither, sampleRate).onsetFrames.empty());
+
+    // A sustained tone is one onset at its start, never a run of fake hits.
+    juce::AudioBuffer<float> tone (1, frames);
+
+    for (int i = 0; i < frames; ++i)
+        tone.setSample (0, i, 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * 440.0f
+                                               * (float) i / (float) sampleRate));
+
+    const auto toneAnalysis = analyseTransients (tone, sampleRate);
+    CHECK (toneAnalysis.onsetFrames.size() == 1);
+    CHECK (! toneAnalysis.onsetFrames.empty() && toneAnalysis.onsetFrames.front() == 0);
+
+    // Weak attack above the gate (-50.5 dBFS).
+    const auto weak = analyseTransients (makeOnsetBuffer (1, frames, { { 24000, 0.003f } }),
+                                         sampleRate);
+    CHECK (weak.onsetFrames.size() == 1);
+    CHECK (! weak.onsetFrames.empty() && weak.onsetFrames.front() == 24000);
+
+    // Same attack below the gate (-66 dBFS): digital silence for the detector.
+    const auto below = analyseTransients (makeOnsetBuffer (1, frames, { { 24000, 0.0005f } }),
+                                          sampleRate);
+    CHECK (below.onsetFrames.empty());
+}
+
+void testTransientSensitivityMapping()
+{
+    const TransientSettings defaults;
+    const auto middle = makeTransientSettings (0.5);
+
+    // The middle setting is the historical detector, unchanged.
+    CHECK (middle.windowSeconds == defaults.windowSeconds);
+    CHECK (middle.hopSeconds == defaults.hopSeconds);
+    CHECK (middle.lookbackSeconds == defaults.lookbackSeconds);
+    CHECK (middle.floorWindowSeconds == defaults.floorWindowSeconds);
+    CHECK (middle.minimumSpacingSeconds == defaults.minimumSpacingSeconds);
+    CHECK (middle.halfPeakRatio == defaults.halfPeakRatio);
+    CHECK (middle.maximumAnalysisSeconds == defaults.maximumAnalysisSeconds);
+    CHECK_NEAR ((float) middle.riseDb, (float) defaults.riseDb, 1.0e-9f);
+    CHECK_NEAR ((float) middle.floorMarginDb, (float) defaults.floorMarginDb, 1.0e-9f);
+    CHECK_NEAR ((float) middle.absoluteGateDb, (float) defaults.absoluteGateDb, 1.0e-9f);
+
+    const auto low = makeTransientSettings (0.0);
+    CHECK_NEAR ((float) low.riseDb, 14.0f, 1.0e-9f);
+    CHECK_NEAR ((float) low.floorMarginDb, 14.0f, 1.0e-9f);
+    CHECK_NEAR ((float) low.absoluteGateDb, -40.0f, 1.0e-9f);
+
+    const auto high = makeTransientSettings (1.0);
+    CHECK_NEAR ((float) high.riseDb, 4.0f, 1.0e-9f);
+    CHECK_NEAR ((float) high.floorMarginDb, 4.0f, 1.0e-9f);
+    CHECK_NEAR ((float) high.absoluteGateDb, -80.0f, 1.0e-9f);
+
+    // Quantization, clamping and non-finite sanitization.
+    CHECK (transientSensitivityLevel (0.0) == 0);
+    CHECK (transientSensitivityLevel (0.5) == 8);
+    CHECK (transientSensitivityLevel (1.0) == 16);
+    CHECK (transientSensitivityLevel (-5.0) == 0);
+    CHECK (transientSensitivityLevel (5.0) == 16);
+    CHECK (transientSensitivityLevel (std::numeric_limits<double>::quiet_NaN()) == 8);
+    CHECK (transientSensitivityLevel (std::numeric_limits<double>::infinity()) == 8);
+    CHECK (transientSensitivityForLevel (8) == 0.5);
+    CHECK (makeTransientSettings (5.0).absoluteGateDb == high.absoluteGateDb);
+    CHECK (makeTransientSettings (-5.0).absoluteGateDb == low.absoluteGateDb);
+    CHECK (makeTransientSettings (std::numeric_limits<double>::quiet_NaN()).absoluteGateDb
+           == middle.absoluteGateDb);
+}
+
+void testTransientSensitivitySelection()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;
+    constexpr int strongFrame = 6000;
+    constexpr int mediumFrame = 18000;
+    constexpr int weakFrame = 30000;
+    constexpr int faintFrame = 42000;
+
+    // Strong -1.9 dBFS, medium -46 dBFS, weak -62 dBFS, faint -70.5 dBFS.
+    const auto buffer = makeOnsetBuffer (1, frames, {
+        { strongFrame, 0.8f },
+        { mediumFrame, 0.005f },
+        { weakFrame, 0.0008f },
+        { faintFrame, 0.0003f }
+    });
+
+    const auto low = analyseTransients (buffer, sampleRate, makeTransientSettings (0.0));
+    CHECK (low.onsetFrames.size() == 1);
+    if (! low.onsetFrames.empty())
+        CHECK (low.onsetFrames.front() == strongFrame);
+
+    const auto middle = analyseTransients (buffer, sampleRate, makeTransientSettings (0.5));
+    CHECK (middle.onsetFrames.size() == 2);
+    if (middle.onsetFrames.size() == 2)
+    {
+        CHECK (middle.onsetFrames[0] == strongFrame);
+        CHECK (middle.onsetFrames[1] == mediumFrame);
+    }
+
+    const auto high = analyseTransients (buffer, sampleRate, makeTransientSettings (1.0));
+    CHECK (high.onsetFrames.size() == 4);
+    if (high.onsetFrames.size() == 4)
+    {
+        CHECK (high.onsetFrames[0] == strongFrame);
+        CHECK (high.onsetFrames[1] == mediumFrame);
+        CHECK (high.onsetFrames[2] == weakFrame);
+        CHECK (high.onsetFrames[3] == faintFrame);
+    }
+
+    // The default argument still means the 0.3.3 behaviour.
+    const auto baseline = analyseTransients (buffer, sampleRate);
+    CHECK (baseline.onsetFrames == middle.onsetFrames);
+}
+
+void testTransientDetectorMinimumSpacing()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;
+
+    // 10 ms apart: below the documented 30 ms minimum, so only the first
+    // onset is accepted.
+    const auto close = analyseTransients (
+        makeOnsetBuffer (1, frames, { { 12000, 0.8f }, { 12480, 0.8f } }), sampleRate);
+    CHECK (close.onsetFrames.size() == 1);
+    CHECK (! close.onsetFrames.empty() && close.onsetFrames.front() == 12000);
+
+    // Exactly 30 ms apart: accepted.
+    const auto exact = analyseTransients (
+        makeOnsetBuffer (1, frames, { { 12000, 0.8f }, { 13440, 0.8f } }), sampleRate);
+    CHECK (exact.onsetFrames.size() == 2);
+
+    // 40 ms apart: accepted, and both are sample-accurate.
+    const auto apart = analyseTransients (
+        makeOnsetBuffer (1, frames, { { 12000, 0.8f }, { 13920, 0.8f } }), sampleRate);
+    CHECK (apart.onsetFrames.size() == 2);
+
+    if (apart.onsetFrames.size() == 2)
+    {
+        CHECK (apart.onsetFrames[0] == 12000);
+        CHECK (apart.onsetFrames[1] == 13920);
+    }
+}
+
+void testTransientDetectorSampleRates()
+{
+    const double rates[] = { 44100.0, 48000.0, 96000.0 };
+
+    for (const auto rate : rates)
+    {
+        const auto frames = (int) rate;
+        const auto analysis = analyseTransients (
+            makeOnsetBuffer (1, frames, { { (int) (rate * 0.25), 0.7f },
+                                          { (int) (rate * 0.60), 0.3f } }), rate);
+
+        CHECK (analysis.onsetFrames.size() == 2);
+
+        if (analysis.onsetFrames.size() == 2)
+        {
+            CHECK (std::abs ((double) analysis.onsetFrames[0] / rate - 0.25) < 0.002);
+            CHECK (std::abs ((double) analysis.onsetFrames[1] / rate - 0.60) < 0.002);
+        }
+    }
+}
+
+void testTransientDetectorStereo()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 96000;
+
+    // Onsets exclusive to the left and right channels, then one on both.
+    const auto analysis = analyseTransients (
+        makeOnsetBuffer (2, frames, { { 4800, 0.6f, 0 },
+                                      { 14400, 0.6f, 1 },
+                                      { 28800, 0.6f, -1 } }), sampleRate);
+
+    CHECK (analysis.onsetFrames.size() == 3);
+
+    if (analysis.onsetFrames.size() == 3)
+    {
+        CHECK (analysis.onsetFrames[0] == 4800);
+        CHECK (analysis.onsetFrames[1] == 14400);
+        CHECK (analysis.onsetFrames[2] == 28800);
+    }
+}
+
+void testTransientDetectorBoundedWork()
+{
+    constexpr double sampleRate = 48000.0;
+    const auto frames = (int) (sampleRate * 120.0); // the store's maximum
+    const auto onsetFrame = frames - 48000;         // 119 s
+
+    const auto buffer = makeOnsetBuffer (1, frames, { { onsetFrame, 0.8f } });
+
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    const auto analysis = analyseTransients (buffer, sampleRate);
+    const auto elapsed = juce::Time::getMillisecondCounterHiRes() - started;
+
+    std::cout << "Transient analysis of 120 s: " << elapsed << " ms, "
+              << analysis.framesAnalysed << " envelope frames" << std::endl;
+
+    // One linear pass over the buffer, never a nested rescan per lookup.
+    CHECK (analysis.framesAnalysed == (frames + 119) / 120);
+    CHECK (analysis.onsetFrames.size() == 1);
+
+    if (! analysis.onsetFrames.empty())
+        CHECK (analysis.onsetFrames.front() == onsetFrame);
+}
+
+void testNextTransientStorePersistenceAndAudition (const juce::File& dir)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;      // 1 s
+    constexpr int firstOnset = 6000;   // 0.125 s
+    constexpr int secondOnset = 18000; // 0.375 s
+    constexpr int thirdOnset = 30000;  // 0.625 s
+
+    auto file = makeTransientWav (dir, "next_transient.wav", sampleRate, frames, 1,
+                                  { { firstOnset, 0.8f }, { secondOnset, 0.6f },
+                                    { thirdOnset, 0.4f } });
+    CHECK (file.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addFiles (0, juce::StringArray { file.getFullPathName() }) == 1);
+
+    const auto* initial = store.getEntry (0, 0);
+    CHECK (initial != nullptr && initial->sample != nullptr);
+
+    if (initial == nullptr || initial->sample == nullptr)
+        return;
+
+    // Settings that every tap must leave alone.
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimEnd, 0.80);
+    store.applyEdit ({ { 0, 0 } }, EditField::Tune, 3.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Pan, -0.25);
+    store.applyEdit ({ { 0, 0 } }, EditField::Level, -2.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Reverse, 1.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Invert, 1.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Swap, 1.0);
+
+    // A second entry sharing the decoded file: the onset cache is shared, but
+    // the edits stay per entry.
+    CHECK (store.addFiles (1, juce::StringArray { file.getFullPathName() }) == 1);
+
+    const auto analysisBefore = store.getTransientAnalysisCount();
+    double value = 0.0;
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK (store.getTransientAnalysisCount() == analysisBefore + 1);
+    CHECK_NEAR ((float) value, (float) firstOnset / (float) frames, 1.0e-4f);
+
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto* afterFirst = store.getEntry (0, 0);
+    CHECK (afterFirst != nullptr);
+
+    if (afterFirst != nullptr)
+    {
+        CHECK_NEAR ((float) afterFirst->edit.start, (float) firstOnset / (float) frames, 1.0e-4f);
+        CHECK_NEAR ((float) afterFirst->edit.end, 0.8f);
+        CHECK_NEAR (afterFirst->edit.tuneSemitones, 3.0f);
+        CHECK_NEAR (afterFirst->edit.pan, -0.25f);
+        CHECK_NEAR (afterFirst->edit.levelDb, -2.0f);
+        CHECK (afterFirst->edit.reverse);
+        CHECK (afterFirst->edit.invert);
+        CHECK (afterFirst->edit.swapChannels);
+    }
+
+    const auto* shared = store.getEntry (1, 0);
+    CHECK (shared != nullptr && shared->edit.start == 0.0);
+
+    // Second and third taps strictly advance; the cache is not re-run.
+    const auto startAfterFirst = store.getEntry (0, 0)->edit.start;
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK (value > startAfterFirst);
+    CHECK (store.getTransientAnalysisCount() == analysisBefore + 1);
+    CHECK_NEAR ((float) value, (float) secondOnset / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto startAfterSecond = store.getEntry (0, 0)->edit.start;
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK (value > startAfterSecond);
+    CHECK_NEAR ((float) value, (float) thirdOnset / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    // No onset left before End: no change, no wrap.
+    const auto startAfterThird = store.getEntry (0, 0)->edit.start;
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) startAfterThird, 1.0e-6f);
+
+    // Trim-end boundary: the third onset is outside [Start, End).
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimEnd, 0.50);
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto beforeBoundary = store.getEntry (0, 0)->edit.start;
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) beforeBoundary, 1.0e-6f);
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.end, 0.5f);
+
+    // An onset exactly at End is not before End.
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimEnd, (double) secondOnset / (double) frames);
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value)); // first onset
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto atBoundaryStart = store.getEntry (0, 0)->edit.start;
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 0.5, value)); // second is exactly at End
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) atBoundaryStart, 1.0e-6f);
+
+    // Restore a normal range and land Start on the second onset for the
+    // persistence and audition checks.
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimEnd, 0.80);
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto committedStart = store.getEntry (0, 0)->edit.start;
+    CHECK_NEAR ((float) committedStart, (float) secondOnset / (float) frames, 1.0e-4f);
+
+    // Remove the shared lane so the audition renders only lane 0.
+    store.clear (1);
+
+    juce::MemoryBlock block;
+    processor.getStateInformation (block);
+
+    ShooterAudioProcessor restored;
+    restored.setStateInformation (block.getData(), (int) block.getSize());
+
+    const auto* restoredEntry = restored.getStore().getEntry (0, 0);
+    CHECK (restoredEntry != nullptr);
+
+    if (restoredEntry != nullptr)
+    {
+        CHECK_NEAR ((float) restoredEntry->edit.start, (float) committedStart, 1.0e-5f);
+        CHECK_NEAR ((float) restoredEntry->edit.end, 0.8f);
+        CHECK_NEAR (restoredEntry->edit.tuneSemitones, 3.0f);
+        CHECK_NEAR (restoredEntry->edit.pan, -0.25f);
+        CHECK_NEAR (restoredEntry->edit.levelDb, -2.0f);
+        CHECK (restoredEntry->edit.reverse);
+        CHECK (restoredEntry->edit.invert);
+        CHECK (restoredEntry->edit.swapChannels);
+    }
+
+    // Reverse was restored above. Disable it for this check: reverse starts
+    // at Trim End, so its first block cannot demonstrate a Trim Start edit.
+    const auto firstBlockPeak = [&] (ShooterAudioProcessor& player)
+    {
+        player.getStore().applyEdit ({ { 0, 0 } }, EditField::Reverse, 0.0);
+        player.prepareToPlay (sampleRate, 512);
+        juce::AudioBuffer<float> audio (2, 256);
+        audio.clear();
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+        player.processBlock (audio, midi);
+        return audio.getMagnitude (0, 0, audio.getNumSamples());
+    };
+    CHECK (firstBlockPeak (restored) > 0.01f);
+
+    ShooterAudioProcessor untrimmed;
+    untrimmed.setStateInformation (block.getData(), (int) block.getSize());
+    untrimmed.getStore().applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0);
+    CHECK (firstBlockPeak (untrimmed) < 1.0e-6f);
+}
+
+void testNextTransientSensitivityAndCache (const juce::File& dir)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;
+    constexpr int strongFrame = 6000;
+    constexpr int mediumFrame = 18000;
+    constexpr int weakFrame = 30000;
+
+    auto file = makeTransientWav (dir, "sensitivity_transient.wav", sampleRate, frames, 1,
+                                  { { strongFrame, 0.8f },
+                                    { mediumFrame, 0.005f },
+                                    { weakFrame, 0.0008f } });
+    CHECK (file.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addFiles (0, juce::StringArray { file.getFullPathName() }) == 1);
+
+    // Settings the tool must never touch.
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimEnd, 0.90);
+    store.applyEdit ({ { 0, 0 } }, EditField::Reverse, 1.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Invert, 1.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Swap, 1.0);
+
+    auto resetStart = [&] { store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0); };
+    auto currentStart = [&] { return store.getEntry (0, 0)->edit.start; };
+
+    const auto initialAnalyses = store.getTransientAnalysisCount();
+    double value = -1.0;
+
+    // Default: strong then medium, and a third tap is a no-op.
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) value, (float) strongFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) value, (float) mediumFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto defaultEnd = currentStart();
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) currentStart(), (float) defaultEnd, 1.0e-6f);
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + 1);
+    CHECK (store.getTransientCacheSize() == 1);
+
+    // Low: only the strong attack; medium and weak are below the gate.
+    resetStart();
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.0, value));
+    CHECK_NEAR ((float) value, (float) strongFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto lowEnd = currentStart();
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 0.0, value));
+    CHECK_NEAR ((float) currentStart(), (float) lowEnd, 1.0e-6f);
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + 2);
+
+    // The low-level list is reused, not re-analysed.
+    resetStart();
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.0, value));
+    CHECK_NEAR ((float) value, (float) strongFrame / (float) frames, 1.0e-4f);
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + 2);
+
+    // High: all three attacks, and only one extra analysis.
+    resetStart();
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 1.0, value));
+    CHECK_NEAR ((float) value, (float) strongFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 1.0, value));
+    CHECK_NEAR ((float) value, (float) mediumFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 1.0, value));
+    CHECK_NEAR ((float) value, (float) weakFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+
+    const auto highEnd = currentStart();
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 1.0, value));
+    CHECK_NEAR ((float) currentStart(), (float) highEnd, 1.0e-6f);
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + 3);
+
+    // Returning to the middle setting uses the valid middle list, never the
+    // high or low one.
+    resetStart();
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) value, (float) strongFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK_NEAR ((float) value, (float) mediumFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+    CHECK (! store.findNextTransientStart ({ 0, 0 }, 0.5, value));
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + 3);
+
+    // Non-finite and out-of-range inputs are sanitized into the cached
+    // middle/high levels instead of creating a new analysis.
+    resetStart();
+    CHECK (store.findNextTransientStart ({ 0, 0 },
+                                         std::numeric_limits<double>::quiet_NaN(), value));
+    CHECK_NEAR ((float) value, (float) strongFrame / (float) frames, 1.0e-4f);
+    store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, value);
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 5.0, value));
+    CHECK_NEAR ((float) value, (float) mediumFrame / (float) frames, 1.0e-4f);
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + 3);
+
+    // Every other setting is untouched by the transient lookup and edit.
+    const auto* entry = store.getEntry (0, 0);
+    CHECK (entry != nullptr);
+
+    if (entry != nullptr)
+    {
+        CHECK_NEAR ((float) entry->edit.end, 0.90f, 1.0e-6f);
+        CHECK (entry->edit.reverse);
+        CHECK (entry->edit.invert);
+        CHECK (entry->edit.swapChannels);
+    }
+
+    // All 17 levels are analysed at most once each, and a second sweep is
+    // cache-only.
+    for (int level = 0; level < transientSensitivityLevels; ++level)
+    {
+        resetStart();
+        double onset = 0.0;
+        CHECK (store.findNextTransientStart ({ 0, 0 },
+                                             transientSensitivityForLevel (level), onset));
+        CHECK (onset > 0.0);
+    }
+
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + transientSensitivityLevels);
+    CHECK (store.getTransientCacheSize() == transientSensitivityLevels);
+
+    for (int level = 0; level < transientSensitivityLevels; ++level)
+    {
+        resetStart();
+        double onset = 0.0;
+        CHECK (store.findNextTransientStart ({ 0, 0 },
+                                             transientSensitivityForLevel (level), onset));
+    }
+
+    CHECK (store.getTransientAnalysisCount() == initialAnalyses + transientSensitivityLevels);
+}
+
+void testTransientCacheIsBounded (const juce::File& dir)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+
+    for (int lane = 0; lane < 4; ++lane)
+    {
+        auto file = makeTransientWav (dir, "cache_bound_" + juce::String (lane) + ".wav",
+                                      sampleRate, frames, 1, { { 6000, 0.8f } });
+        CHECK (file.existsAsFile());
+        CHECK (store.addFiles (lane, juce::StringArray { file.getFullPathName() }) == 1);
+    }
+
+    const auto initialAnalyses = store.getTransientAnalysisCount();
+    double value = 0.0;
+
+    for (int lane = 0; lane < 4; ++lane)
+        for (int level = 0; level < transientSensitivityLevels; ++level)
+        {
+            store.applyEdit ({ { lane, 0 } }, EditField::TrimStart, 0.0);
+            CHECK (store.findNextTransientStart ({ lane, 0 },
+                                                 transientSensitivityForLevel (level), value));
+        }
+
+    CHECK (store.getTransientAnalysisCount()
+           == initialAnalyses + 4 * transientSensitivityLevels);
+    CHECK (store.getTransientCacheSize() <= store.getTransientCacheCapacity());
+    CHECK (store.getTransientCacheSize() < 4 * transientSensitivityLevels);
+}
 
 void testEditorLayoutGeometry()
 {
@@ -2276,6 +2966,131 @@ void testEditorFxChainFollowsPlaylistClicks (const juce::File& dir)
     }
 }
 
+void testEditorDeleteSelectedSampleShortcut (const juce::File& dir)
+{
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+
+    auto first = makeWav (dir, "delete_first.wav", 48000.0, 400, 0.20f);
+    auto middle = makeWav (dir, "delete_middle.wav", 48000.0, 420, 0.25f);
+    auto last = makeWav (dir, "delete_last.wav", 48000.0, 440, 0.30f);
+    auto other = makeWav (dir, "delete_other_lane.wav", 48000.0, 460, 0.35f);
+
+    CHECK (first.existsAsFile());
+    CHECK (middle.existsAsFile());
+    CHECK (last.existsAsFile());
+    CHECK (other.existsAsFile());
+
+    CHECK (store.addFiles (0, juce::StringArray { first.getFullPathName(),
+                                                  middle.getFullPathName(),
+                                                  last.getFullPathName() }) == 3);
+    CHECK (store.addFiles (1, juce::StringArray { other.getFullPathName() }) == 1);
+
+    std::unique_ptr<juce::AudioProcessorEditor> owner;
+    auto* editor = makeEditor (processor, owner, 1280, 860);
+    CHECK (editor != nullptr);
+
+    if (editor == nullptr)
+        return;
+
+    auto* lane = editor->getLaneForPlaylist (0);
+    auto* otherLane = editor->getLaneForPlaylist (1);
+    CHECK (lane != nullptr);
+    CHECK (otherLane != nullptr);
+
+    if (lane == nullptr || otherLane == nullptr)
+        return;
+
+    // The lane is a real keyboard focus target, and a click on a row selects it.
+    CHECK (lane->getWantsKeyboardFocus());
+    CHECK (lane->getMouseClickGrabsKeyboardFocus());
+
+    // No selection: both keys are safe no-ops and neither playlist changes.
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::backspaceKey));
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::deleteKey));
+    CHECK (store.getNumFiles (0) == 3);
+    CHECK (store.getNumFiles (1) == 1);
+    CHECK (componentTextContains (*lane, "CLEAR"));
+
+    // Modified variants belong to the host; the handler declines them.
+    CHECK (! pressLaneKey (*editor, 0, juce::KeyPress::deleteKey,
+                           juce::ModifierKeys (juce::ModifierKeys::ctrlModifier)));
+    CHECK (! pressLaneKey (*editor, 0, juce::KeyPress::backspaceKey,
+                           juce::ModifierKeys (juce::ModifierKeys::shiftModifier)));
+    CHECK (store.getNumFiles (0) == 3);
+
+    // Backspace on the middle entry removes only that entry and clears the
+    // selection, so a repeated key cannot slide onto the row that shifted up.
+    CHECK (clickLane (*editor, 0, laneRowPoint (1)));
+    CHECK (editor->isEntrySelected ({ 0, 1 }));
+    CHECK (componentTextContains (editor->getSampleEditor(), "Backspace"));
+
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::backspaceKey));
+    CHECK (store.getNumFiles (0) == 2);
+    CHECK (store.getNumFiles (1) == 1);
+
+    const auto* firstEntry = store.getEntry (0, 0);
+    const auto* lastEntry = store.getEntry (0, 1);
+    CHECK (firstEntry != nullptr && firstEntry->file == first);
+    CHECK (lastEntry != nullptr && lastEntry->file == last);
+
+    // References only: every audio file is still on disk, and the other lane
+    // still owns its own row.
+    CHECK (first.existsAsFile());
+    CHECK (middle.existsAsFile());
+    CHECK (last.existsAsFile());
+    CHECK (other.existsAsFile());
+    CHECK (store.getEntry (1, 0) != nullptr && store.getEntry (1, 0)->file == other);
+
+    // Selection was cleared by the deletion: repeat presses delete nothing.
+    CHECK (editor->isEntrySelected ({ 0, 0 }) == false);
+    CHECK (editor->isEntrySelected ({ 0, 1 }) == false);
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::backspaceKey));
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::deleteKey));
+    CHECK (store.getNumFiles (0) == 2);
+
+    // Delete removes the clicked row and keeps the remaining order.
+    CHECK (clickLane (*editor, 0, laneRowPoint (0)));
+    CHECK (editor->isEntrySelected ({ 0, 0 }));
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::deleteKey));
+    CHECK (store.getNumFiles (0) == 1);
+    CHECK (store.getEntry (0, 0) != nullptr && store.getEntry (0, 0)->file == last);
+    CHECK (first.existsAsFile());
+    CHECK (store.getNumFiles (1) == 1);
+
+    // Multi-selection is ambiguous: the shortcut is consumed as a safe no-op,
+    // not turned into a bulk delete and not routed to Clear.
+    auto fourth = makeWav (dir, "delete_fourth.wav", 48000.0, 480, 0.20f);
+    auto fifth = makeWav (dir, "delete_fifth.wav", 48000.0, 500, 0.22f);
+    CHECK (fourth.existsAsFile() && fifth.existsAsFile());
+    CHECK (store.addFiles (0, juce::StringArray { fourth.getFullPathName(),
+                                                  fifth.getFullPathName() }) == 2);
+    CHECK (store.getNumFiles (0) == 3);
+
+    CHECK (clickLane (*editor, 0, laneRowPoint (0)));
+    CHECK (clickLane (*editor, 0, laneRowPoint (1),
+                      juce::ModifierKeys (juce::ModifierKeys::ctrlModifier)));
+    CHECK (editor->isEntrySelected ({ 0, 0 }));
+    CHECK (editor->isEntrySelected ({ 0, 1 }));
+
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::backspaceKey));
+    CHECK (store.getNumFiles (0) == 3);
+    CHECK (editor->isEntrySelected ({ 0, 0 }));
+    CHECK (editor->isEntrySelected ({ 0, 1 }));
+
+    // A selection that belongs to another lane is not deleted by this lane.
+    CHECK (clickLane (*editor, 1, laneRowPoint (0)));
+    CHECK (editor->isEntrySelected ({ 1, 0 }));
+    CHECK (clickLane (*editor, 0, laneHeaderPoint()));
+    CHECK (pressLaneKey (*editor, 0, juce::KeyPress::deleteKey));
+    CHECK (store.getNumFiles (1) == 1);
+    CHECK (store.getNumFiles (0) == 3);
+    CHECK (store.getEntry (1, 0) != nullptr && store.getEntry (1, 0)->file == other);
+    // Structural edits can rebuild the lanes; inspect the current component.
+    auto* currentLane = editor->getLaneForPlaylist (0);
+    CHECK (currentLane != nullptr && componentTextContains (*currentLane, "CLEAR"));
+}
+
 void testEditorActiveLaneSurvivesDeletion()
 {
     ShooterAudioProcessor processor;
@@ -2358,6 +3173,442 @@ void testEditorPresetLoadNeverSilentlyRetargets (const juce::File& dir)
     presetRoot.deleteRecursively();
 }
 
+void testEditorNextTransientButton (const juce::File& dir)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;
+    constexpr int strongFrame = 6000;
+    constexpr int mediumFrame = 18000;
+    constexpr int weakFrame = 30000;
+
+    auto file = makeTransientWav (dir, "button_transient.wav", sampleRate, frames, 1,
+                                  { { strongFrame, 0.8f },
+                                    { mediumFrame, 0.005f },
+                                    { weakFrame, 0.0008f } });
+    auto other = makeTransientWav (dir, "button_other.wav", sampleRate, frames, 1,
+                                   { { 12000, 0.5f } });
+    CHECK (file.existsAsFile());
+    CHECK (other.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addFiles (0, juce::StringArray { file.getFullPathName() }) == 1);
+    CHECK (store.addFiles (1, juce::StringArray { other.getFullPathName() }) == 1);
+
+    // A legacy invert flag stays set while the control is no longer shown.
+    CHECK (store.applyEdit ({ { 0, 0 } }, EditField::Invert, 1.0));
+
+    std::unique_ptr<juce::AudioProcessorEditor> owner;
+    auto* editor = makeEditor (processor, owner, 1280, 860);
+    CHECK (editor != nullptr);
+
+    if (editor == nullptr)
+        return;
+
+    auto& panel = editor->getSampleEditor();
+    auto& button = panel.getNextTransientButton();
+    auto& knob = panel.getTransientSensitivitySlider();
+    auto& valueLabel = panel.getTransientSensitivityValueLabel();
+    auto& title = panel.getTransientTitleLabel();
+
+    CHECK (button.getButtonText() == "NEXT");
+    CHECK (title.getText() == "NEXT TRANSIENT");
+    CHECK (knob.getSliderStyle() == juce::Slider::RotaryHorizontalVerticalDrag);
+    CHECK_NEAR ((float) knob.getValue(), 0.5f, 1.0e-6f);
+    CHECK_NEAR ((float) knob.getDoubleClickReturnValue(), 0.5f, 1.0e-6f);
+    CHECK (knob.getName() == "Transient sensitivity");
+    CHECK (knob.getTooltip().containsIgnoreCase ("sensitivity"));
+    CHECK (button.getTooltip().containsIgnoreCase ("START"));
+    CHECK (valueLabel.getText() == "SENSITIVITY 50%");
+    CHECK (knob.isEnabled());
+
+    // The polarity control is gone; Reverse and Swap are untouched.
+    CHECK (! componentTextContains (panel, "POLARITY"));
+    CHECK (! componentTextContains (panel, "INVERTED"));
+    CHECK (componentTextContains (panel, "REVERSE"));
+    CHECK (componentTextContains (panel, "L/R"));
+
+    // No selection: the edit button is disabled but the tool setting remains.
+    CHECK (! button.isEnabled());
+
+    // Ambiguous multi-selection: disabled, and a stale click is a no-op.
+    editor->selectEntriesForSnapshot ({ { 0, 0 }, { 1, 0 } });
+    CHECK (! button.isEnabled());
+
+    const auto beforeStaleClick = store.getEntry (0, 0)->edit.start;
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) beforeStaleClick, 1.0e-6f);
+    CHECK_NEAR ((float) store.getEntry (1, 0)->edit.start, 0.0f, 1.0e-6f);
+
+    // Single selection: enabled.
+    editor->selectEntriesForSnapshot ({ { 0, 0 } });
+    CHECK (button.isEnabled());
+
+    // Moving the knob alone must not edit Start, publish playback state or run
+    // an analysis. Only the button path may do that.
+    const auto startBeforeKnob = store.getEntry (0, 0)->edit.start;
+    const auto publishedTrimBeforeKnob = store.getEntry (0, 0)->item.trimStart;
+    const auto analysesBeforeKnob = store.getTransientAnalysisCount();
+
+    knob.setValue (1.0, juce::sendNotificationSync);
+    knob.setValue (0.0, juce::sendNotificationSync);
+    knob.setValue (0.25, juce::sendNotificationSync);
+
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) startBeforeKnob, 1.0e-6f);
+    CHECK_NEAR ((float) store.getEntry (0, 0)->item.trimStart,
+                (float) publishedTrimBeforeKnob, 1.0e-6f);
+    CHECK (store.getTransientAnalysisCount() == analysesBeforeKnob);
+    CHECK (valueLabel.getText() == "SENSITIVITY 25%");
+
+    // Double-click reset returns the knob to the middle default.
+    knob.setValue (0.9, juce::sendNotificationSync);
+    knob.mouseDoubleClick (makeClickEvent (knob, knob.getLocalBounds().getCentre(), {}));
+    CHECK_NEAR ((float) knob.getValue(), 0.5f, 1.0e-6f);
+    CHECK (valueLabel.getText() == "SENSITIVITY 50%");
+
+    // Low sensitivity through the real slider/button path: only the strong hit.
+    knob.setValue (0.0, juce::sendNotificationSync);
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start,
+                (float) strongFrame / (float) frames, 1.0e-4f);
+
+    const auto atLow = store.getEntry (0, 0)->edit.start;
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) atLow, 1.0e-6f);
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.end, 1.0f, 1.0e-6f);
+
+    // Default: strong then medium, then a no-op.
+    CHECK (store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0));
+    knob.setValue (0.5, juce::sendNotificationSync);
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start,
+                (float) strongFrame / (float) frames, 1.0e-4f);
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start,
+                (float) mediumFrame / (float) frames, 1.0e-4f);
+
+    const auto atDefault = store.getEntry (0, 0)->edit.start;
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) atDefault, 1.0e-6f);
+
+    // High: all three detected attacks, then a no-op.
+    CHECK (store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, 0.0));
+    knob.setValue (1.0, juce::sendNotificationSync);
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start,
+                (float) strongFrame / (float) frames, 1.0e-4f);
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start,
+                (float) mediumFrame / (float) frames, 1.0e-4f);
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start,
+                (float) weakFrame / (float) frames, 1.0e-4f);
+
+    const auto atHigh = store.getEntry (0, 0)->edit.start;
+    button.onClick();
+    CHECK_NEAR ((float) store.getEntry (0, 0)->edit.start, (float) atHigh, 1.0e-6f);
+
+    // Only Start moved; the legacy invert flag, reverse, swap and End survive.
+    const auto* entry = store.getEntry (0, 0);
+    CHECK (entry != nullptr);
+
+    if (entry != nullptr)
+    {
+        CHECK (entry->edit.invert);
+        CHECK (! entry->edit.reverse);
+        CHECK (! entry->edit.swapChannels);
+        CHECK_NEAR ((float) entry->edit.end, 1.0f, 1.0e-6f);
+        CHECK (entry->item.invert);
+    }
+
+    // Missing sample: disabled.
+    const auto missingPath = dir.getChildFile ("button_missing.wav").getFullPathName();
+    CHECK (store.addFiles (3, juce::StringArray { missingPath }) == 1);
+    editor->selectEntriesForSnapshot ({ { 3, 0 } });
+    CHECK (! button.isEnabled());
+
+    // Bounds at both supported editor sizes: everything stays inside the
+    // sample editor, the knob is adjacent to the button, and no control
+    // overlaps another.
+    const int sizes[][2] = { { 1280, 860 }, { 1120, 800 } };
+
+    for (const auto& size : sizes)
+    {
+        owner->setSize (size[0], size[1]);
+
+        const auto panelLocal = panel.getLocalBounds();
+        const auto buttonBounds = button.getBounds();
+        const auto knobBounds = knob.getBounds();
+        const auto valueBounds = valueLabel.getBounds();
+        const auto titleBounds = title.getBounds();
+
+        CHECK (panelLocal.contains (buttonBounds));
+        CHECK (panelLocal.contains (knobBounds));
+        CHECK (panelLocal.contains (valueBounds));
+        CHECK (panelLocal.contains (titleBounds));
+
+        CHECK (! buttonBounds.intersects (knobBounds));
+        CHECK (! buttonBounds.intersects (valueBounds));
+        CHECK (! knobBounds.intersects (valueBounds));
+        CHECK (! titleBounds.intersects (knobBounds));
+
+        const auto gap = knobBounds.getX() - buttonBounds.getRight();
+        CHECK (gap >= 0 && gap <= 12);
+        CHECK (buttonBounds.getWidth() >= 60);
+        CHECK (buttonBounds.getHeight() >= 18);
+        CHECK (knobBounds.getWidth() >= 20);
+        CHECK (knobBounds.getHeight() >= 20);
+        CHECK (valueBounds.getWidth() >= 100);
+        CHECK (valueBounds.getHeight() >= 10);
+    }
+}
+
+void testLegacyInvertStateWithoutPolarityUi (const juce::File& dir)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int frames = 48000;
+
+    auto file = makeTransientWav (dir, "legacy_invert.wav", sampleRate, frames, 1,
+                                  { { 6000, 0.8f } });
+    CHECK (file.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+
+    // A version-3 project tree written by an earlier build: the editor showed a
+    // POLARITY toggle, so the state may contain invert="1".
+    juce::ValueTree root ("PLAYLISTS");
+    root.setProperty ("version", 3, nullptr);
+    root.setProperty ("count", 4, nullptr);
+
+    juce::ValueTree list ("PLAYLIST");
+    list.setProperty ("index", 0, nullptr);
+    list.setProperty ("name", "Transient", nullptr);
+    list.setProperty ("custom", 0, nullptr);
+    list.setProperty ("laneId", 0, nullptr);
+    list.setProperty ("volumeDb", 0.0, nullptr);
+    list.setProperty ("pan", 0.0, nullptr);
+
+    juce::ValueTree fileNode ("FILE");
+    fileNode.setProperty ("path", file.getFullPathName(), nullptr);
+    fileNode.setProperty ("start", 0.0, nullptr);
+    fileNode.setProperty ("end", 1.0, nullptr);
+    fileNode.setProperty ("invert", 1, nullptr);
+    list.addChild (fileNode, -1, nullptr);
+    root.addChild (list, -1, nullptr);
+
+    CHECK (store.restoreState (root));
+
+    const auto* entry = store.getEntry (0, 0);
+    CHECK (entry != nullptr);
+
+    if (entry != nullptr)
+    {
+        CHECK (entry->edit.invert);
+        CHECK (entry->item.invert);
+        CHECK (! entry->edit.reverse);
+        CHECK (! entry->edit.swapChannels);
+    }
+
+    // The Next Transient edit must not clear the persisted/DSP invert flag.
+    double nextStart = 0.0;
+    CHECK (store.findNextTransientStart ({ 0, 0 }, 0.5, nextStart));
+    CHECK (store.applyEdit ({ { 0, 0 } }, EditField::TrimStart, nextStart));
+
+    const auto* afterEdit = store.getEntry (0, 0);
+    CHECK (afterEdit != nullptr);
+
+    if (afterEdit != nullptr)
+    {
+        CHECK (afterEdit->edit.invert);
+        CHECK (afterEdit->item.invert);
+    }
+
+    // Processor state round-trip keeps the legacy flag.
+    juce::MemoryBlock block;
+    processor.getStateInformation (block);
+
+    ShooterAudioProcessor restored;
+    restored.setStateInformation (block.getData(), (int) block.getSize());
+
+    const auto* restoredEntry = restored.getStore().getEntry (0, 0);
+    CHECK (restoredEntry != nullptr);
+
+    if (restoredEntry != nullptr)
+    {
+        CHECK (restoredEntry->edit.invert);
+        CHECK (restoredEntry->item.invert);
+    }
+
+    // The editor no longer offers polarity, but Reverse and L/R swap remain.
+    std::unique_ptr<juce::AudioProcessorEditor> owner;
+    auto* editor = makeEditor (processor, owner, 1280, 860);
+    CHECK (editor != nullptr);
+
+    if (editor != nullptr)
+    {
+        auto& panel = editor->getSampleEditor();
+        CHECK (! componentTextContains (panel, "POLARITY"));
+        CHECK (! componentTextContains (panel, "INVERTED"));
+        CHECK (componentTextContains (panel, "REVERSE"));
+        CHECK (componentTextContains (panel, "L/R"));
+    }
+}
+
+//==============================================================================
+// 0.3.6 native design regressions: selection must remain legible without
+// colour, and the sample island must keep its geometry through single, multiple
+// and single selections at both supported editor widths.
+
+void testEditorSelectionCuesAtTwoWidths (const juce::File& dir)
+{
+    auto a = makeWav (dir, "cue_lane_a.wav", 48000.0, 24000, 0.5f);
+    auto b = makeWav (dir, "cue_lane_b.wav", 48000.0, 18000, 0.4f);
+    CHECK (a.existsAsFile());
+    CHECK (b.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addFiles (0, juce::StringArray { a.getFullPathName() }) == 1);
+    CHECK (store.addFiles (1, juce::StringArray { b.getFullPathName() }) == 1);
+    store.addFxSlot (0, EffectType::transientShaper);
+    store.addFxSlot (1, EffectType::saturation);
+
+    std::unique_ptr<juce::AudioProcessorEditor> owner;
+    auto* editor = makeEditor (processor, owner, 1280, 860);
+    CHECK (editor != nullptr);
+
+    if (editor == nullptr)
+        return;
+
+    const int sizes[][2] = { { 1280, 860 }, { 1120, 800 } };
+
+    for (const auto& size : sizes)
+    {
+        owner->setSize (size[0], size[1]);
+
+        CHECK (clickLane (*editor, 0, laneHeaderPoint()));
+        CHECK (editor->getActivePlaylist() == 0);
+        CHECK (clickLane (*editor, 0, laneRowPoint (0)));
+        CHECK (editor->isEntrySelected ({ 0, 0 }));
+
+        auto* lane0 = editor->getLaneForPlaylist (0);
+        auto* lane1 = editor->getLaneForPlaylist (1);
+        CHECK (lane0 != nullptr);
+        CHECK (lane1 != nullptr);
+
+        if (lane0 != nullptr && lane1 != nullptr)
+        {
+            // A selected row replaces its waveform glyph with a text marker.
+            CHECK (lane0->getRowLeadingGlyph (0) == ">");
+            CHECK (lane1->getRowLeadingGlyph (0) == "wave");
+            CHECK (lane0->getFxOwnershipBadge() == "FX");
+            CHECK (lane1->getFxOwnershipBadge().isEmpty());
+        }
+
+        const auto ctrl = juce::ModifierKeys (juce::ModifierKeys::ctrlModifier);
+        CHECK (clickLane (*editor, 1, laneRowPoint (0), ctrl));
+        CHECK (editor->isEntrySelected ({ 0, 0 }));
+        CHECK (editor->isEntrySelected ({ 1, 0 }));
+
+        if (lane0 != nullptr && lane1 != nullptr)
+        {
+            CHECK (lane0->getRowLeadingGlyph (0) == ">");
+            CHECK (lane1->getRowLeadingGlyph (0) == ">");
+        }
+
+        CHECK (clickLane (*editor, 0, laneRowPoint (0)));
+        CHECK (editor->isEntrySelected ({ 0, 0 }));
+        CHECK (! editor->isEntrySelected ({ 1, 0 }));
+    }
+}
+
+void testEditorDesignLayoutAtTwoWidths (const juce::File& dir)
+{
+    auto a = makeWav (dir, "layout_lane_a.wav", 48000.0, 24000, 0.5f);
+    auto b = makeWav (dir, "layout_lane_b.wav", 48000.0, 16000, 0.4f);
+    CHECK (a.existsAsFile());
+    CHECK (b.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addFiles (0, juce::StringArray { a.getFullPathName() }) == 1);
+    CHECK (store.addFiles (1, juce::StringArray { b.getFullPathName() }) == 1);
+    store.addFxSlot (0, EffectType::transientShaper);
+    store.addFxSlot (0, EffectType::disperser);
+    store.addFxSlot (0, EffectType::eq3);
+    store.addFxSlot (0, EffectType::saturation);
+
+    std::unique_ptr<juce::AudioProcessorEditor> owner;
+    auto* editor = makeEditor (processor, owner, 1280, 860);
+    CHECK (editor != nullptr);
+
+    if (editor == nullptr)
+        return;
+
+    auto& panel = editor->getSampleEditor();
+    auto& waveform = panel.getWaveform();
+    const int sizes[][2] = { { 1280, 860 }, { 1120, 800 } };
+
+    for (const auto& size : sizes)
+    {
+        owner->setSize (size[0], size[1]);
+
+        const auto playlist = editor->getPlaylistAreaBounds();
+        const auto context = editor->getContextBounds();
+        const auto sample = editor->getSampleEditorBounds();
+        const auto cadence = editor->getCadenceBounds();
+        const auto strip = editor->getFxChainBounds();
+        const auto footer = editor->getFooterBounds();
+
+        // Zone order and the sample/cadence split.
+        CHECK (playlist.getBottom() <= context.getY());
+        CHECK (context.getBottom() <= sample.getY());
+        CHECK (sample.getRight() <= cadence.getX());
+        CHECK (sample.getY() == cadence.getY());
+        CHECK (sample.getBottom() == cadence.getBottom());
+        CHECK (sample.getWidth() > cadence.getWidth() * 2);
+        CHECK (sample.getBottom() <= strip.getY());
+        CHECK (strip.getBottom() <= footer.getY());
+        CHECK (playlist.getHeight() >= 180);
+        CHECK (sample.getHeight() >= 160);
+        CHECK (strip.getHeight() >= 230);
+        CHECK (cadence.getWidth() >= 150);
+
+        // Single selection: real trim handles and a readable adjacent ruler.
+        editor->selectEntriesForSnapshot ({ { 0, 0 } });
+        const auto singleEditor = editor->getSampleEditorBounds();
+        const auto singlePlot = waveform.getPlotBounds();
+        const auto singleRuler = waveform.getRulerBounds();
+        CHECK (waveform.getVisibleTrimHandleCount() == 2);
+        CHECK (waveform.getMultiRowCount() == 0);
+        CHECK (waveform.getRulerLabelCount() == 5);
+        CHECK (singleRuler.getY() - singlePlot.getBottom() >= 0);
+        CHECK (singleRuler.getY() - singlePlot.getBottom() <= 8);
+        CHECK (panel.getSelectionLabel().getText().contains ("layout_lane_a.wav"));
+
+        // Multiple selection: stacked waveforms, same geometry, no handles,
+        // no file names and no summary line removed by a748cf7.
+        editor->selectEntriesForSnapshot ({ { 0, 0 }, { 1, 0 } });
+        CHECK (editor->getSampleEditorBounds() == singleEditor);
+        CHECK (waveform.getPlotBounds() == singlePlot);
+        CHECK (waveform.getVisibleTrimHandleCount() == 0);
+        CHECK (waveform.getMultiRowCount() == 2);
+        CHECK (waveform.getRulerLabelCount() == 5);
+        CHECK (waveform.getRulerBounds().getY() - waveform.getPlotBounds().getBottom() >= 0);
+        CHECK (waveform.getRulerBounds().getY() - waveform.getPlotBounds().getBottom() <= 8);
+        CHECK (! panel.getSelectionLabel().getText().contains ("layout_lane_a.wav"));
+        CHECK (! componentTextContains (panel, "MIXED:"));
+        CHECK (! componentTextContains (panel, "common scale"));
+
+        // Back to one: the exact same plot returns and grabs are offered again.
+        editor->selectEntriesForSnapshot ({ { 0, 0 } });
+        CHECK (editor->getSampleEditorBounds() == singleEditor);
+        CHECK (waveform.getPlotBounds() == singlePlot);
+        CHECK (waveform.getVisibleTrimHandleCount() == 2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2409,12 +3660,28 @@ int main()
     testPlaylistPersistence (dir);
     testV1FixtureMigration (dir);
     testV1SwapPromotesToStereo (dir);
+    testTransientDetectorKnownOnsets();
+    testTransientDetectorGates();
+    testTransientSensitivityMapping();
+    testTransientSensitivitySelection();
+    testTransientDetectorMinimumSpacing();
+    testTransientDetectorSampleRates();
+    testTransientDetectorStereo();
+    testTransientDetectorBoundedWork();
+    testNextTransientStorePersistenceAndAudition (dir);
+    testNextTransientSensitivityAndCache (dir);
+    testTransientCacheIsBounded (dir);
     testEditorLayoutGeometry();
     testEditorEmptyChainHasNoDecorativeCards();
     testEditorChainGestures();
     testEditorFxChainFollowsPlaylistClicks (dir);
+    testEditorDeleteSelectedSampleShortcut (dir);
     testEditorActiveLaneSurvivesDeletion();
     testEditorPresetLoadNeverSilentlyRetargets (dir);
+    testEditorNextTransientButton (dir);
+    testLegacyInvertStateWithoutPolarityUi (dir);
+    testEditorSelectionCuesAtTwoWidths (dir);
+    testEditorDesignLayoutAtTwoWidths (dir);
 
     std::cout << checks << " checks, " << failures << " failures" << std::endl;
 

@@ -111,13 +111,14 @@ int main (int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::cout << "Usage: shooter_editor_snapshot <out.png> [single|multi|empty|min]" << std::endl;
+        std::cout << "Usage: shooter_editor_snapshot <out.png> [single|multi|empty|min|multi-min]" << std::endl;
         return 2;
     }
 
     const juce::String mode = argc > 2 ? juce::String (argv[2]) : juce::String ("single");
 
-    if (mode != "single" && mode != "multi" && mode != "empty" && mode != "min")
+    if (mode != "single" && mode != "multi" && mode != "empty" && mode != "min"
+        && mode != "multi-min")
     {
         std::cout << "Unknown mode: " << mode << std::endl;
         return 2;
@@ -223,7 +224,7 @@ int main (int argc, char** argv)
         return 1;
     }
 
-    if (mode == "min")
+    if (mode == "min" || mode == "multi-min")
         editor->setSize (1120, 800);
     else
         editor->setSize (1280, 860);
@@ -233,7 +234,7 @@ int main (int argc, char** argv)
         clickLaneHeader (*shooterEditor, shell);
         shooterEditor->selectEntriesForSnapshot ({ { shell, 0 } });
     }
-    else if (mode == "multi")
+    else if (mode == "multi" || mode == "multi-min")
     {
         clickLaneHeader (*shooterEditor, 0);
         shooterEditor->selectEntriesForSnapshot ({ { 0, 0 }, { 0, 1 }, { 4, 0 } });

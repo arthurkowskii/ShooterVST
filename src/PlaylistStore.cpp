@@ -1,4 +1,5 @@
 #include "PlaylistStore.h"
+#include "TransientDetector.h"
 
 #include <algorithm>
 #include <cmath>
@@ -479,6 +480,88 @@ bool PlaylistStore::applyEdit (const std::vector<EntryRef>& refs, EditField fiel
 
     notify();
     return true;
+}
+
+bool PlaylistStore::findNextTransientStart (EntryRef ref, double sensitivity, double& nextStart)
+{
+    const auto* entry = getEntry (ref.playlist, ref.row);
+
+    if (entry == nullptr || entry->sample == nullptr)
+        return false;
+
+    const auto& sample = *entry->sample;
+    const auto length = sample.buffer.getNumSamples();
+
+    if (length <= 0)
+        return false;
+
+    const TransientCacheKey key { &sample, transientSensitivityLevel (sensitivity) };
+    auto cached = transientOnsets.find (key);
+
+    if (cached == transientOnsets.end())
+    {
+        auto analysis = analyseTransients (sample.buffer, sample.sourceSampleRate,
+                                           makeTransientSettings (sensitivity));
+        ++transientAnalysisCount;
+
+        if ((int) transientOnsets.size() >= maxTransientCacheEntries)
+            evictOldestTransientCacheEntry();
+
+        TransientCacheEntry cacheEntry;
+        cacheEntry.onsetFrames = std::move (analysis.onsetFrames);
+        cached = transientOnsets.emplace (key, std::move (cacheEntry)).first;
+    }
+
+    cached->second.lastUse = ++transientCacheClock;
+
+    const auto& onsets = cached->second.onsetFrames;
+
+    // Same frame conversion as Engine::startVoice: floor for Start, ceil for
+    // End. The search is strictly inside [startFrame, endFrame).
+    const auto startFrame = juce::jlimit (0, length,
+                                          (int) std::floor (entry->edit.start * (double) length));
+    const auto endFrame = juce::jlimit (0, length,
+                                        (int) std::ceil (entry->edit.end * (double) length));
+
+    if (endFrame <= startFrame)
+        return false;
+
+    auto index = findNextOnsetIndex (onsets, startFrame, endFrame);
+
+    while (index >= 0)
+    {
+        const auto onsetFrame = onsets[(size_t) index];
+
+        // The half-sample offset maps back to onsetFrame under the engine's
+        // floor(start * length) conversion, so repeated taps cannot land on the
+        // same onset through floating-point rounding. It must still be strictly
+        // inside the user's End.
+        const auto candidate = ((double) onsetFrame + 0.5) / (double) length;
+
+        if (candidate > entry->edit.start && candidate < entry->edit.end)
+        {
+            nextStart = candidate;
+            return true;
+        }
+
+        index = findNextOnsetIndex (onsets, onsetFrame, endFrame);
+    }
+
+    return false;
+}
+
+void PlaylistStore::evictOldestTransientCacheEntry()
+{
+    if (transientOnsets.empty())
+        return;
+
+    auto oldest = transientOnsets.begin();
+
+    for (auto it = transientOnsets.begin(); it != transientOnsets.end(); ++it)
+        if (it->second.lastUse < oldest->second.lastUse)
+            oldest = it;
+
+    transientOnsets.erase (oldest);
 }
 
 void PlaylistStore::publish (int playlist)
