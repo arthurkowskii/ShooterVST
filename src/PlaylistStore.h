@@ -48,6 +48,7 @@ struct FxSlot
     int id = 0;
     EffectType type = EffectType::none;
     bool bypassed = false;
+    int modelVersion = 0; // 0 = legacy, 1 = measured Disperser
     std::array<float, maxEffectParams> params {};
 
     float param (int index) const noexcept
@@ -57,13 +58,44 @@ struct FxSlot
     }
 };
 
+/** Why a playlist create/rename was refused. The UI shows the matching message
+    instead of guessing from a bool. */
+enum class PlaylistEditError
+{
+    none,
+    invalidPlaylist,
+    notCustom,
+    emptyName,
+    nameTooLong,
+    duplicateName,
+    limitReached,
+    failed
+};
+
+struct PlaylistEditResult
+{
+    bool ok = false;
+    PlaylistEditError error = PlaylistEditError::none;
+    int index = -1;
+    juce::String name;
+
+    explicit operator bool() const noexcept { return ok; }
+
+    /** Stable machine code for the WebView bridge (empty on success). */
+    static juce::String errorCode (PlaylistEditError error);
+
+    /** Human-readable, user-facing message (empty on success). */
+    static juce::String describe (PlaylistEditError error);
+};
+
 /** Message-thread model of the playlists, lane mixer and insert racks.
 
-    Four default playlists always exist and cannot be renamed or removed. Up to
-    12 custom playlists can be added (16 total). Every decoded Sample is owned
-    for the lifetime of the processor so the audio thread can keep raw Sample
-    pointers; per-entry edits live in PlaybackItem values that are copied into
-    voices at trigger time.
+    Four default playlists always exist and cannot be removed; any playlist can
+    be renamed without changing its immutable lane id. Up to 12 custom playlists
+    can be added (16 total). Every decoded Sample is owned for the lifetime of
+    the processor so the audio thread can keep raw Sample pointers; per-entry
+    edits live in PlaybackItem values that are copied into voices at trigger
+    time.
 */
 class PlaylistStore
 {
@@ -74,6 +106,21 @@ public:
     juce::String getPlaylistName (int playlist) const;
     bool isCustomPlaylist (int playlist) const;
     int getLaneId (int playlist) const;
+
+    PlaylistMode getPlaylistMode (int playlist) const;
+
+    /** Sets Sequence or Random. Returns false only for an invalid playlist;
+        setting the current mode again is a successful no-op. */
+    bool setPlaylistMode (int playlist, PlaylistMode mode);
+
+    /** Validating create. Names are trimmed, case-insensitively unique and at
+        most maxPlaylistNameLength characters; duplicates and overflow are
+        reported, never silently suffixed. */
+    PlaylistEditResult addCustomPlaylistChecked (const juce::String& name);
+
+    /** Validating rename for any playlist, base or custom. The lane id, its
+        samples, edits, mixer, offset and FX chain are untouched. */
+    PlaylistEditResult renamePlaylistChecked (int playlist, const juce::String& name);
 
     int addCustomPlaylist (const juce::String& name);
     bool renamePlaylist (int playlist, const juce::String& name);
@@ -130,6 +177,11 @@ public:
     bool setPlaylistVolume (int playlist, float db);
     bool setPlaylistPan (int playlist, float pan);
 
+    /** Per-lane launch delay in milliseconds, 0..3000. Default 0 for legacy
+        states. Finite values are clamped; non-finite input is rejected. */
+    double getPlaylistOffsetMs (int playlist) const;
+    bool setPlaylistOffsetMs (int playlist, double milliseconds);
+
     // Insert rack (ordered, independent per lane).
     int getNumFxSlots (int playlist) const;
     const FxSlot* getFxSlot (int playlist, int orderIndex) const;
@@ -163,8 +215,10 @@ private:
         juce::String name;
         bool custom = false;
         int laneId = 0;
+        PlaylistMode mode = PlaylistMode::sequence;
         float volumeDb = 0.0f;
         float pan = 0.0f;
+        double offsetMs = 0.0;
         std::vector<FxSlot> fxSlots;
         std::vector<PlaylistEntry> entries;
     };
@@ -179,7 +233,6 @@ private:
     void loadEntry (Playlist& playlist, const juce::String& path,
                     const EditSettings& edit, bool legacyMono);
     std::shared_ptr<const Sample> decodeSample (const juce::File& file, juce::String& error);
-    juce::String makeUniqueName (const juce::String& requested, int ignoreIndex) const;
     int allocateLaneId() const;
     int allocateSlotId (const Playlist& playlist) const;
     void resetEngineLanes();

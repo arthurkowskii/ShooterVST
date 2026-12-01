@@ -54,6 +54,28 @@ int PlaylistStore::getLaneId (int playlist) const
     return isValidPlaylist (playlist) ? playlists[(size_t) playlist].laneId : -1;
 }
 
+PlaylistMode PlaylistStore::getPlaylistMode (int playlist) const
+{
+    return isValidPlaylist (playlist) ? playlists[(size_t) playlist].mode
+                                      : PlaylistMode::sequence;
+}
+
+bool PlaylistStore::setPlaylistMode (int playlist, PlaylistMode mode)
+{
+    if (! isValidPlaylist (playlist))
+        return false;
+
+    auto& list = playlists[(size_t) playlist];
+
+    if (list.mode == mode)
+        return true;
+
+    list.mode = mode;
+    engine.setLaneMode (list.laneId, mode);
+    notify();
+    return true;
+}
+
 int PlaylistStore::allocateLaneId() const
 {
     std::array<bool, maxPlaylists> used {};
@@ -119,52 +141,90 @@ int PlaylistStore::getMissingCount (int playlist) const
     return count;
 }
 
-juce::String PlaylistStore::makeUniqueName (const juce::String& requested, int ignoreIndex) const
+juce::String PlaylistEditResult::errorCode (PlaylistEditError error)
 {
-    auto base = requested.trim();
-
-    if (base.isEmpty())
-        base = "Custom";
-
-    if (base.length() > maxPlaylistNameLength)
-        base = base.substring (0, maxPlaylistNameLength).trim();
-
-    auto exists = [this, ignoreIndex] (const juce::String& candidate)
+    switch (error)
     {
-        for (int i = 0; i < (int) playlists.size(); ++i)
-            if (i != ignoreIndex && playlists[(size_t) i].name.equalsIgnoreCase (candidate))
-                return true;
-
-        return false;
-    };
-
-    if (! exists (base))
-        return base;
-
-    for (int suffix = 2; suffix < 1000; ++suffix)
-    {
-        const auto tail = " " + juce::String (suffix);
-        auto candidate = base.substring (0, maxPlaylistNameLength - tail.length()).trim() + tail;
-
-        if (! exists (candidate))
-            return candidate;
+        case PlaylistEditError::none: return {};
+        case PlaylistEditError::invalidPlaylist: return "invalid-playlist";
+        case PlaylistEditError::notCustom: return "not-custom";
+        case PlaylistEditError::emptyName: return "empty-name";
+        case PlaylistEditError::nameTooLong: return "name-too-long";
+        case PlaylistEditError::duplicateName: return "duplicate-name";
+        case PlaylistEditError::limitReached: return "limit-reached";
+        case PlaylistEditError::failed: return "playlist-edit-failed";
     }
 
-    return base;
+    return "playlist-edit-failed";
+}
+
+juce::String PlaylistEditResult::describe (PlaylistEditError error)
+{
+    switch (error)
+    {
+        case PlaylistEditError::none: return {};
+        case PlaylistEditError::invalidPlaylist: return "Playlist not found";
+        case PlaylistEditError::notCustom: return "Built-in playlists cannot be removed";
+        case PlaylistEditError::emptyName: return "A playlist name is required";
+        case PlaylistEditError::nameTooLong:
+            return "Name must be " + juce::String (PlaylistStore::maxPlaylistNameLength)
+                   + " characters or fewer";
+        case PlaylistEditError::duplicateName: return "A playlist with this name already exists";
+        case PlaylistEditError::limitReached:
+            return "Limit reached: " + juce::String (maxPlaylists) + " playlists";
+        case PlaylistEditError::failed: return "Playlist update failed";
+    }
+
+    return "Playlist update failed";
 }
 
 int PlaylistStore::addCustomPlaylist (const juce::String& name)
 {
+    const auto result = addCustomPlaylistChecked (name);
+    return result.ok ? result.index : -1;
+}
+
+PlaylistEditResult PlaylistStore::addCustomPlaylistChecked (const juce::String& name)
+{
+    PlaylistEditResult result;
+
     if ((int) playlists.size() >= maxPlaylists)
-        return -1;
+    {
+        result.error = PlaylistEditError::limitReached;
+        return result;
+    }
+
+    const auto trimmed = name.trim();
+
+    if (trimmed.isEmpty())
+    {
+        result.error = PlaylistEditError::emptyName;
+        return result;
+    }
+
+    if (trimmed.length() > maxPlaylistNameLength)
+    {
+        result.error = PlaylistEditError::nameTooLong;
+        return result;
+    }
+
+    for (const auto& playlist : playlists)
+        if (playlist.name.equalsIgnoreCase (trimmed))
+        {
+            result.error = PlaylistEditError::duplicateName;
+            return result;
+        }
 
     const auto laneId = allocateLaneId();
 
     if (laneId < 0)
-        return -1;
+    {
+        result.error = PlaylistEditError::limitReached;
+        return result;
+    }
 
     Playlist playlist;
-    playlist.name = makeUniqueName (name, -1);
+    playlist.name = trimmed;
     playlist.custom = true;
     playlist.laneId = laneId;
 
@@ -177,28 +237,59 @@ int PlaylistStore::addCustomPlaylist (const juce::String& name)
     publishChain (index);
     publishOrder();
     notify();
-    return index;
+
+    result.ok = true;
+    result.index = index;
+    result.name = trimmed;
+    return result;
 }
 
 bool PlaylistStore::renamePlaylist (int playlist, const juce::String& name)
 {
-    if (! isCustomPlaylist (playlist))
-        return false;
+    return renamePlaylistChecked (playlist, name).ok;
+}
 
-    auto trimmed = name.trim();
+PlaylistEditResult PlaylistStore::renamePlaylistChecked (int playlist, const juce::String& name)
+{
+    PlaylistEditResult result;
+
+    if (! isValidPlaylist (playlist))
+    {
+        result.error = PlaylistEditError::invalidPlaylist;
+        return result;
+    }
+
+    const auto trimmed = name.trim();
 
     if (trimmed.isEmpty())
-        return false;
+    {
+        result.error = PlaylistEditError::emptyName;
+        return result;
+    }
+
+    if (trimmed.length() > maxPlaylistNameLength)
+    {
+        result.error = PlaylistEditError::nameTooLong;
+        return result;
+    }
+
+    for (int i = 0; i < (int) playlists.size(); ++i)
+        if (i != playlist && playlists[(size_t) i].name.equalsIgnoreCase (trimmed))
+        {
+            result.error = PlaylistEditError::duplicateName;
+            return result;
+        }
 
     auto& target = playlists[(size_t) playlist];
-    const auto unique = makeUniqueName (trimmed, playlist);
 
-    if (unique == target.name)
-        return false;
-
-    target.name = unique;
+    // The lane id is the routing identity; only the display name changes.
+    target.name = trimmed;
     notify();
-    return true;
+
+    result.ok = true;
+    result.index = playlist;
+    result.name = trimmed;
+    return result;
 }
 
 bool PlaylistStore::removePlaylist (int playlist)
@@ -576,6 +667,8 @@ void PlaylistStore::publish (int playlist)
         if (entry.item.sample != nullptr)
             snapshot->items.push_back (entry.item);
 
+    engine.setLaneOffsetMs (list.laneId, list.offsetMs);
+    engine.setLaneMode (list.laneId, list.mode);
     engine.setPlaylist (list.laneId, std::move (snapshot));
 }
 
@@ -627,6 +720,7 @@ void PlaylistStore::publishChain (int playlist)
         target.stateIndex = juce::jlimit (0, maxFxSlots - 1, slot.id);
         target.type = slot.type;
         target.bypassed = slot.bypassed;
+        target.modelVersion = slot.modelVersion;
         target.params = slot.params;
     }
 
@@ -711,6 +805,28 @@ bool PlaylistStore::setPlaylistPan (int playlist, float pan)
     return true;
 }
 
+double PlaylistStore::getPlaylistOffsetMs (int playlist) const
+{
+    return isValidPlaylist (playlist) ? playlists[(size_t) playlist].offsetMs : 0.0;
+}
+
+bool PlaylistStore::setPlaylistOffsetMs (int playlist, double milliseconds)
+{
+    if (! isValidPlaylist (playlist) || ! std::isfinite (milliseconds))
+        return false;
+
+    auto& list = playlists[(size_t) playlist];
+    const auto value = juce::jlimit (0.0, 3000.0, milliseconds);
+
+    if (std::abs (value - list.offsetMs) < 1.0e-9)
+        return false;
+
+    list.offsetMs = value;
+    engine.setLaneOffsetMs (list.laneId, list.offsetMs);
+    notify();
+    return true;
+}
+
 int PlaylistStore::getNumFxSlots (int playlist) const
 {
     return isValidPlaylist (playlist) ? (int) playlists[(size_t) playlist].fxSlots.size() : 0;
@@ -771,8 +887,9 @@ bool PlaylistStore::addFxSlot (int playlist, EffectType type)
     slot.id = slotId;
     slot.type = type;
     slot.bypassed = false;
+    slot.modelVersion = type == EffectType::disperser ? 1 : 0;
 
-    const auto& descriptor = getEffectDescriptor (type);
+    const auto& descriptor = getEffectDescriptorForModel (type, slot.modelVersion);
 
     for (int i = 0; i < descriptor.numParams; ++i)
         slot.params[(size_t) i] = descriptor.params[(size_t) i].defaultValue;
@@ -854,12 +971,13 @@ bool PlaylistStore::setFxParam (int playlist, int slotId, int paramIndex, float 
     for (auto& slot : playlists[(size_t) playlist].fxSlots)
         if (slot.id == slotId)
         {
-            const auto& descriptor = getEffectDescriptor (slot.type);
+            const auto& descriptor = getEffectDescriptorForModel (slot.type, slot.modelVersion);
 
             if (! juce::isPositiveAndBelow (paramIndex, descriptor.numParams))
                 return false;
 
-            const auto clamped = clampEffectParam (slot.type, paramIndex, value);
+            const auto clamped = clampEffectParamForModel (slot.type, slot.modelVersion,
+                                                           paramIndex, value);
 
             if (std::abs (clamped - slot.params[(size_t) paramIndex]) < 1.0e-6f)
                 return false;
@@ -896,6 +1014,9 @@ juce::ValueTree PlaylistStore::createState() const
         list.setProperty ("laneId", playlist.laneId, nullptr);
         list.setProperty ("volumeDb", (double) playlist.volumeDb, nullptr);
         list.setProperty ("pan", (double) playlist.pan, nullptr);
+        list.setProperty ("offsetMs", playlist.offsetMs, nullptr);
+        list.setProperty ("mode", playlist.mode == PlaylistMode::random ? "random" : "sequence",
+                          nullptr);
 
         for (const auto& entry : playlist.entries)
         {
@@ -922,6 +1043,7 @@ juce::ValueTree PlaylistStore::createState() const
             fx.setProperty ("id", slot.id, nullptr);
             fx.setProperty ("type", getEffectDescriptor (slot.type).id, nullptr);
             fx.setProperty ("bypass", slot.bypassed ? 1 : 0, nullptr);
+            fx.setProperty ("model", slot.modelVersion, nullptr);
 
             for (int i = 0; i < maxEffectParams; ++i)
                 fx.setProperty (juce::Identifier ("p" + juce::String (i)),
@@ -1056,6 +1178,8 @@ bool PlaylistStore::restoreState (const juce::ValueTree& playlistsTree)
             FxSlot slot;
             slot.type = type;
             slot.bypassed = (int) fxTree.getProperty ("bypass", 0) != 0;
+            slot.modelVersion = type == EffectType::disperser
+                                    ? juce::jlimit (0, 1, (int) fxTree.getProperty ("model", 0)) : 0;
 
             auto id = (int) fxTree.getProperty ("id", -1);
 
@@ -1077,15 +1201,15 @@ bool PlaylistStore::restoreState (const juce::ValueTree& playlistsTree)
             used[(size_t) id] = true;
             slot.id = id;
 
-            const auto& descriptor = getEffectDescriptor (type);
+            const auto& descriptor = getEffectDescriptorForModel (type, slot.modelVersion);
 
             for (int i = 0; i < maxEffectParams; ++i)
                 slot.params[(size_t) i] = descriptor.numParams > i
                                               ? descriptor.params[(size_t) i].defaultValue : 0.0f;
 
             for (int i = 0; i < descriptor.numParams; ++i)
-                slot.params[(size_t) i] = clampEffectParam (
-                    type, i, (float) (double) fxTree.getProperty (
+                slot.params[(size_t) i] = clampEffectParamForModel (
+                    type, slot.modelVersion, i, (float) (double) fxTree.getProperty (
                         juce::Identifier ("p" + juce::String (i)),
                         (double) descriptor.params[(size_t) i].defaultValue));
 
@@ -1107,6 +1231,13 @@ bool PlaylistStore::restoreState (const juce::ValueTree& playlistsTree)
                 auto& target = restored[(size_t) childIndex];
                 ++childIndex;
 
+                // Base lanes keep their identity but their display name is
+                // user-editable; a stored name replaces the default.
+                const auto storedName = listTree.getProperty ("name", target.name).toString().trim();
+
+                if (storedName.isNotEmpty())
+                    target.name = storedName;
+
                 for (const auto& fileTree : listTree)
                 {
                     if (! fileTree.hasType ("FILE"))
@@ -1124,7 +1255,11 @@ bool PlaylistStore::restoreState (const juce::ValueTree& playlistsTree)
                 break;
 
             Playlist playlist;
-            playlist.name = uniqueName (listTree.getProperty ("name", "Custom").toString());
+            playlist.name = listTree.getProperty ("name", "Custom").toString().trim();
+
+            if (playlist.name.isEmpty())
+                playlist.name = "Custom";
+
             playlist.custom = true;
             playlist.laneId = -1;
 
@@ -1159,6 +1294,14 @@ bool PlaylistStore::restoreState (const juce::ValueTree& playlistsTree)
                                                 (float) (double) listTree.getProperty ("volumeDb", 0.0));
                 target.pan = juce::jlimit (-1.0f, 1.0f,
                                            (float) (double) listTree.getProperty ("pan", 0.0));
+
+                const auto restoredOffset = (double) listTree.getProperty ("offsetMs", 0.0);
+                target.offsetMs = std::isfinite (restoredOffset)
+                                      ? juce::jlimit (0.0, 3000.0, restoredOffset) : 0.0;
+
+                target.mode = listTree.getProperty ("mode", "sequence").toString()
+                                      .equalsIgnoreCase ("random")
+                                  ? PlaylistMode::random : PlaylistMode::sequence;
 
                 if (! std::isfinite (target.volumeDb))
                     target.volumeDb = 0.0f;
@@ -1199,6 +1342,21 @@ bool PlaylistStore::restoreState (const juce::ValueTree& playlistsTree)
                 }
             }
     }
+
+    // Resolve every name after all stored names are known. Clearing the
+    // placeholders first lets a legitimate swap (lane 0 renamed to the old
+    // lane 1 name and vice versa) survive, while still repairing duplicates.
+    std::vector<juce::String> requestedNames;
+    requestedNames.reserve (restored.size());
+
+    for (const auto& playlist : restored)
+        requestedNames.push_back (playlist.name);
+
+    for (auto& playlist : restored)
+        playlist.name.clear();
+
+    for (int i = 0; i < (int) restored.size(); ++i)
+        restored[(size_t) i].name = uniqueName (requestedNames[(size_t) i]);
 
     // Assign stable lane ids. Older states have none; duplicates and gaps are
     // repaired here so every lane has a unique routing/state index.

@@ -4,11 +4,13 @@
 #include "PresetLibrary.h"
 #include "Processor.h"
 #include "Selection.h"
+#include "ShooterAudioAudit.h"
 #include "TransientDetector.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -360,6 +362,319 @@ void testRepeatTiming (const juce::File& dir)
         CHECK (onsets[(size_t) i] == i * 4800);
 }
 
+void testRepeatIntervalAcrossHundredMs (const juce::File& dir)
+{
+    // Cadence is a trigger interval, not the per-playlist offset. The native
+    // range 0.5..30 Hz spans 2 s down to 33.3 ms, so repeats must be exact on
+    // both sides of 100 ms (48 Hz would be 20.8 ms and is out of range).
+    struct Case
+    {
+        float hz;
+        int interval;
+        const char* name;
+    };
+
+    const Case cases[] = { { 30.0f, 1600, "repeat_30hz.wav" },
+                           { 12.0f, 4000, "repeat_12hz.wav" },
+                           { 9.6f, 5000, "repeat_9_6hz.wav" } };
+
+    for (const auto& c : cases)
+    {
+        Engine engine;
+        engine.prepare (48000.0, 512);
+        engine.setRateHz (c.hz);
+        engine.setRepeatEnabled (true);
+
+        auto a = loadSample (makeWav (dir, c.name, 48000.0, 100, 0.05f));
+        engine.setPlaylist (0, makeSnapshot ({ itemFor (a) }));
+
+        auto audio = render (engine, c.interval * 5 + 64, {});
+        auto onsets = onsetPositions (audio.left);
+
+        CHECK ((int) onsets.size() >= 4);
+
+        for (int i = 0; i < (int) onsets.size(); ++i)
+            CHECK (onsets[(size_t) i] == i * c.interval);
+    }
+}
+
+
+struct HitPeak
+{
+    float left = 0.0f;
+    float right = 0.0f;
+};
+
+HitPeak hitBoth (Engine& engine, int note, int frames = 256)
+{
+    juce::AudioBuffer<float> buffer (2, frames);
+    buffer.clear();
+    juce::MidiBuffer midi;
+    midi.addEvent (juce::MidiMessage::noteOn (1, note, (juce::uint8) 100), 0);
+    engine.process (buffer, midi);
+
+    HitPeak peak { buffer.getMagnitude (0, 0, frames), buffer.getMagnitude (1, 0, frames) };
+
+    juce::AudioBuffer<float> silence (2, frames);
+    silence.clear();
+    juce::MidiBuffer off;
+    off.addEvent (juce::MidiMessage::noteOff (1, note), 0);
+    engine.process (silence, off);
+    return peak;
+}
+
+int classifyPeak (float peak)
+{
+    if (std::abs (peak - 0.10f) < 0.02f) return 0;
+    if (std::abs (peak - 0.20f) < 0.02f) return 1;
+    if (std::abs (peak - 0.30f) < 0.02f) return 2;
+    return -1;
+}
+
+void testPlaylistModes (const juce::File& dir)
+{
+    auto a = loadSample (makeWav (dir, "mode_a.wav", 48000.0, 100, 0.10f));
+    auto b = loadSample (makeWav (dir, "mode_b.wav", 48000.0, 100, 0.20f));
+    auto c = loadSample (makeWav (dir, "mode_c.wav", 48000.0, 100, 0.30f));
+    CHECK (a != nullptr && b != nullptr && c != nullptr);
+
+    if (a == nullptr || b == nullptr || c == nullptr)
+        return;
+
+    Engine engine;
+    engine.prepare (48000.0, 512);
+    engine.setRepeatEnabled (false);
+    engine.setRateHz (1.0f);
+    engine.setPlaylist (0, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+
+    engine.setLaneMode (0, PlaylistMode::sequence);
+    const float expected[] = { 0.10f, 0.20f, 0.30f, 0.10f, 0.20f, 0.30f };
+
+    for (int i = 0; i < 6; ++i)
+        CHECK_NEAR (hitBoth (engine, 60).left, expected[i], 0.01f);
+
+    // Random draws uniformly from the same list, without following the cursor.
+    engine.setLaneMode (0, PlaylistMode::random);
+    int counts[3] = { 0, 0, 0 };
+    int deviations = 0;
+    bool inSet = true;
+
+    for (int i = 0; i < 80; ++i)
+    {
+        const auto peak = hitBoth (engine, 60).left;
+        const auto index = classifyPeak (peak);
+        inSet = inSet && index >= 0;
+
+        if (index >= 0)
+            ++counts[index];
+
+        if (std::abs (peak - expected[i % 3]) > 0.01f)
+            ++deviations;
+    }
+
+    CHECK (inSet);
+    CHECK (counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+    CHECK (deviations > 0);
+
+    // Random leaves the sequence cursor untouched, so Sequence resumes at c.
+    Engine resume;
+    resume.prepare (48000.0, 512);
+    resume.setRepeatEnabled (false);
+    resume.setPlaylist (0, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+    resume.setLaneMode (0, PlaylistMode::sequence);
+    CHECK_NEAR (hitBoth (resume, 60).left, 0.10f, 0.01f);
+    CHECK_NEAR (hitBoth (resume, 60).left, 0.20f, 0.01f);
+    resume.setLaneMode (0, PlaylistMode::random);
+
+    for (int i = 0; i < 6; ++i)
+        (void) hitBoth (resume, 60);
+
+    resume.setLaneMode (0, PlaylistMode::sequence);
+    CHECK_NEAR (hitBoth (resume, 60).left, 0.30f, 0.01f);
+
+    // Lanes are independent: sequence on the left, random on the right.
+    Engine independent;
+    independent.setLaneMix (0, 0.0f, -1.0f);
+    independent.setLaneMix (1, 0.0f, 1.0f);
+    independent.prepare (48000.0, 512);
+    independent.setRepeatEnabled (false);
+    independent.setPlaylist (0, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+    independent.setPlaylist (1, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+    independent.setLaneMode (0, PlaylistMode::sequence);
+    independent.setLaneMode (1, PlaylistMode::random);
+
+    bool rightInSet = true;
+    bool rightSawTwo = false;
+    int rightFirst = -1;
+
+    for (int i = 0; i < 30; ++i)
+    {
+        const auto peak = hitBoth (independent, 60);
+        CHECK_NEAR (peak.left, expected[i % 3], 0.01f);
+        const auto index = classifyPeak (peak.right);
+        rightInSet = rightInSet && index >= 0;
+
+        if (rightFirst < 0)
+            rightFirst = index;
+        else if (index != rightFirst)
+            rightSawTwo = true;
+    }
+
+    CHECK (rightInSet);
+    CHECK (rightSawTwo);
+
+    // A random hit captured at trigger time still honours the lane offset.
+    Engine delayed;
+    delayed.prepare (48000.0, 512);
+    delayed.setRepeatEnabled (false);
+    delayed.setPlaylist (0, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+    delayed.setLaneMode (0, PlaylistMode::random);
+    delayed.setLaneOffsetMs (0, 100.0);
+    RenderOptions offsetOptions;
+    offsetOptions.blockSize = 256;
+    const auto delayedAudio = render (delayed, 6000, offsetOptions);
+    const auto delayedOnsets = onsetPositions (delayedAudio.left);
+    CHECK (! delayedOnsets.empty() && delayedOnsets[0] == 4800);
+    CHECK (classifyPeak (delayedAudio.left[4800]) >= 0);
+
+    // Held repeat keeps re-drawing and varies across hits.
+    Engine repeated;
+    repeated.prepare (48000.0, 512);
+    repeated.setRepeatEnabled (true);
+    repeated.setRateHz (30.0f);
+    repeated.setPlaylist (0, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+    repeated.setLaneMode (0, PlaylistMode::random);
+    const auto repeatedAudio = render (repeated, 33000, {});
+    const auto repeatedOnsets = onsetPositions (repeatedAudio.left);
+    CHECK ((int) repeatedOnsets.size() >= 18);
+    bool repeatInSet = true;
+    bool repeatSawTwo = false;
+    int repeatFirst = -1;
+
+    for (int position : repeatedOnsets)
+    {
+        const auto index = classifyPeak (repeatedAudio.left[(size_t) position]);
+        repeatInSet = repeatInSet && index >= 0;
+
+        if (repeatFirst < 0)
+            repeatFirst = index;
+        else if (index != repeatFirst)
+            repeatSawTwo = true;
+    }
+
+    CHECK (repeatInSet);
+    CHECK (repeatSawTwo);
+
+    // Preview uses the same trigger path and therefore the same random mode.
+    Engine preview;
+    preview.prepare (48000.0, 512);
+    preview.setRepeatEnabled (false);
+    preview.setPlaylist (0, makeSnapshot ({ itemFor (a), itemFor (b), itemFor (c) }));
+    preview.setLaneMode (0, PlaylistMode::random);
+    bool previewInSet = true;
+    bool previewSawTwo = false;
+    int previewFirst = -1;
+
+    for (int i = 0; i < 20; ++i)
+    {
+        preview.setPreviewHeld (true);
+        juce::AudioBuffer<float> held (2, 256);
+        held.clear();
+        juce::MidiBuffer none;
+        preview.process (held, none);
+        const auto index = classifyPeak (held.getMagnitude (0, 0, 256));
+        previewInSet = previewInSet && index >= 0;
+
+        if (previewFirst < 0)
+            previewFirst = index;
+        else if (index != previewFirst)
+            previewSawTwo = true;
+
+        preview.setPreviewHeld (false);
+        juce::AudioBuffer<float> released (2, 256);
+        released.clear();
+        preview.process (released, none);
+    }
+
+    CHECK (previewInSet);
+    CHECK (previewSawTwo);
+}
+
+void testPlaylistModePersistence (const juce::File& dir)
+{
+    auto a = makeWav (dir, "mode_persist_a.wav", 48000.0, 4800, 0.10f);
+    auto b = makeWav (dir, "mode_persist_b.wav", 48000.0, 4800, 0.20f);
+    CHECK (a.existsAsFile() && b.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addCustomPlaylist ("Random Lane") == 4);
+    store.addFiles (0, juce::StringArray { a.getFullPathName() });
+    store.addFiles (4, juce::StringArray { b.getFullPathName() });
+    CHECK (store.setPlaylistMode (0, PlaylistMode::random));
+    CHECK (store.setPlaylistMode (4, PlaylistMode::random));
+    CHECK (store.getPlaylistMode (0) == PlaylistMode::random);
+    CHECK (store.getPlaylistMode (4) == PlaylistMode::random);
+    CHECK (processor.getEngine().getLaneMode (store.getLaneId (0)) == PlaylistMode::random);
+    CHECK (processor.getEngine().getLaneMode (store.getLaneId (4)) == PlaylistMode::random);
+    CHECK (! store.setPlaylistMode (99, PlaylistMode::random));
+    CHECK (store.setPlaylistMode (0, PlaylistMode::random)); // no-op success
+
+    // A legacy state without the optional property restores as Sequence.
+    auto legacy = store.createState().createCopy();
+
+    for (int i = 0; i < legacy.getNumChildren(); ++i)
+        legacy.getChild (i).removeProperty ("mode", nullptr);
+
+    Engine legacyEngine;
+    PlaylistStore legacyStore (legacyEngine);
+    CHECK (legacyStore.restoreState (legacy));
+
+    for (int i = 0; i < legacyStore.getNumPlaylists(); ++i)
+        CHECK (legacyStore.getPlaylistMode (i) == PlaylistMode::sequence);
+
+    // Project state keeps both modes in a fresh processor.
+    juce::MemoryBlock block;
+    processor.getStateInformation (block);
+    ShooterAudioProcessor restored;
+    restored.setStateInformation (block.getData(), (int) block.getSize());
+    auto& restoredStore = restored.getStore();
+    CHECK (restoredStore.getPlaylistMode (0) == PlaylistMode::random);
+    CHECK (restoredStore.getPlaylistMode (4) == PlaylistMode::random);
+    CHECK (restoredStore.getPlaylistMode (1) == PlaylistMode::sequence);
+    CHECK (restored.getEngine().getLaneMode (restoredStore.getLaneId (0)) == PlaylistMode::random);
+    CHECK (restored.getEngine().getLaneMode (restoredStore.getLaneId (4)) == PlaylistMode::random);
+
+    restored.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    buffer.clear();
+    juce::MidiBuffer midi;
+    midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+    restored.processBlock (buffer, midi);
+    CHECK (buffer.getMagnitude (0, 0, 512) > 0.0f);
+    CHECK (restored.getEngine().getPlayhead (restoredStore.getLaneId (0)) == 0u); // random does not advance
+    CHECK (restored.getEngine().getPlayhead (restoredStore.getLaneId (4)) == 0u);
+
+    // Preset state keeps the modes too.
+    const auto presetRoot = dir.getChildFile ("ModePresets");
+    PresetLibrary library (presetRoot);
+    CHECK (library.save ("User", "Mode Kit", processor.createPresetState()).wasOk());
+    const auto presets = library.scan();
+    CHECK (presets.size() == 1);
+
+    if (! presets.isEmpty())
+    {
+        ShooterAudioProcessor presetRestored;
+        presetRestored.getPresetLibrary().setRootDirectory (presetRoot);
+        CHECK (presetRestored.loadPreset (presets[0].file).wasOk());
+        auto& presetStore = presetRestored.getStore();
+        CHECK (presetStore.getPlaylistMode (0) == PlaylistMode::random);
+        CHECK (presetStore.getPlaylistMode (4) == PlaylistMode::random);
+        CHECK (presetStore.getPlaylistMode (1) == PlaylistMode::sequence);
+        CHECK (presetRestored.getEngine().getLaneMode (presetStore.getLaneId (0)) == PlaylistMode::random);
+    }
+}
+
 void testReleaseStopsNewHits (const juce::File& dir)
 {
     Engine engine;
@@ -646,6 +961,53 @@ void testEditAppliesOnNextTrigger (const juce::File& dir)
     CHECK_NEAR (rest.left[5900], 0.4f);   // global 6000: next repeat hit
 }
 
+void testEngineStackFootprint()
+{
+    // The measured Disperser banks live on the heap. This test also exercises
+    // the seven-Engine pattern used by the routing test under a 1 MiB stack.
+    CHECK (sizeof (Engine) <= 64 * 1024);
+    CHECK (sizeof (ShooterAudioProcessor) <= 128 * 1024);
+    std::array<Engine, 7> stackBank;
+    (void) stackBank;
+}
+
+void testHeldPreview (const juce::File& dir)
+{
+    Engine engine;
+    engine.prepare (48000.0, 512);
+    engine.setRateHz (8.0f);
+    auto sample = loadSample (makeWav (dir, "held_preview.wav", 48000.0, 64, 0.2f));
+    engine.setPlaylist (0, makeSnapshot ({ itemFor (sample) }));
+    RenderOptions noMidi;
+    noMidi.noteOnAt = -1;
+    engine.setPreviewHeld (true);
+    const auto held = render (engine, 6001, noMidi);
+    CHECK_NEAR (held.left[0], 0.2f);
+    CHECK_NEAR (held.left[5999], 0.0f);
+    CHECK_NEAR (held.left[6000], 0.2f);
+    engine.setPreviewHeld (false);
+    const auto released = render (engine, 6500, noMidi);
+    CHECK_NEAR (released.left[0], 0.2f); // Existing tail is not cut.
+    CHECK_NEAR (released.left[5999], 0.0f);
+    engine.setPreviewHeld (true);
+    CHECK_NEAR (render (engine, 1, noMidi).left[0], 0.2f);
+    engine.reset();
+    CHECK_NEAR (render (engine, 6500, noMidi).left[6000], 0.0f);
+    engine.setRepeatEnabled (false);
+    engine.setPreviewHeld (true);
+    const auto single = render (engine, 6001, noMidi);
+    CHECK_NEAR (single.left[0], 0.2f);
+    CHECK_NEAR (single.left[6000], 0.0f);
+    engine.setPreviewHeld (false);
+    render (engine, 64, noMidi);
+    // Releasing the UI must not release a MIDI note of the same pitch.
+    engine.setRepeatEnabled (true);
+    engine.setPreviewHeld (true);
+    render (engine, 64, {});
+    engine.setPreviewHeld (false);
+    CHECK_NEAR (render (engine, 6001, noMidi).left[5936], 0.2f);
+}
+
 void testStoreEditLeavesRunningVoiceUntouched (const juce::File& dir)
 {
     ShooterAudioProcessor processor;
@@ -779,6 +1141,41 @@ void testCustomPlaylistLimitsAndRename()
     CHECK (store.getPlaylistName (0) == "Transient");
     CHECK (! store.isCustomPlaylist (0));
 
+    // Built-in lanes can be renamed; their routing lane id is immutable.
+    const auto baseLaneId = store.getLaneId (0);
+    CHECK (store.renamePlaylist (0, "Impact"));
+    CHECK (store.getPlaylistName (0) == "Impact");
+    CHECK (store.getLaneId (0) == baseLaneId);
+    CHECK (! store.isCustomPlaylist (0));
+
+    // Duplicate, empty and over-long names are rejected without changing the kit.
+    CHECK (! store.renamePlaylist (1, "Impact"));
+    CHECK (store.getPlaylistName (1) == "Kick");
+    CHECK (! store.renamePlaylist (1, "   "));
+    CHECK (! store.renamePlaylist (1, juce::String::repeatedString ("x", PlaylistStore::maxPlaylistNameLength + 1)));
+    CHECK (store.getPlaylistName (1) == "Kick");
+
+    // Creating a custom playlist with an existing name is rejected too.
+    CHECK (store.addCustomPlaylist ("impact") == -1);
+    CHECK (store.getNumPlaylists() == 4);
+
+    const auto duplicateCreate = store.addCustomPlaylistChecked ("Impact");
+    CHECK (! duplicateCreate.ok && duplicateCreate.error == PlaylistEditError::duplicateName);
+    CHECK (PlaylistEditResult::describe (duplicateCreate.error).contains ("already exists"));
+    const auto emptyCreate = store.addCustomPlaylistChecked ("   ");
+    CHECK (emptyCreate.error == PlaylistEditError::emptyName);
+    const auto duplicateRename = store.renamePlaylistChecked (1, "Impact");
+    CHECK (duplicateRename.error == PlaylistEditError::duplicateName);
+    CHECK (store.getPlaylistName (1) == "Kick");
+    const auto emptyRename = store.renamePlaylistChecked (1, "   ");
+    CHECK (emptyRename.error == PlaylistEditError::emptyName);
+    const auto longRename = store.renamePlaylistChecked (
+        1, juce::String::repeatedString ("x", PlaylistStore::maxPlaylistNameLength + 1));
+    CHECK (longRename.error == PlaylistEditError::nameTooLong);
+    const auto invalidRename = store.renamePlaylistChecked (99, "Ghost");
+    CHECK (invalidRename.error == PlaylistEditError::invalidPlaylist);
+    CHECK (PlaylistEditResult::errorCode (invalidRename.error) == "invalid-playlist");
+
     for (int i = 0; i < 12; ++i)
         CHECK (store.addCustomPlaylist ("Custom " + juce::String (i + 1)) == 4 + i);
 
@@ -786,18 +1183,23 @@ void testCustomPlaylistLimitsAndRename()
     CHECK (store.addCustomPlaylist ("Overflow") == -1);
     CHECK (engine.getNumActivePlaylists() == 16);
 
-    CHECK (! store.renamePlaylist (0, "Nope"));
+    const auto limitResult = store.addCustomPlaylistChecked ("Extra");
+    CHECK (! limitResult.ok && limitResult.error == PlaylistEditError::limitReached);
+    CHECK (PlaylistEditResult::describe (limitResult.error).contains ("16"));
+
+    const auto customLaneId = store.getLaneId (4);
     CHECK (store.renamePlaylist (4, "Muzzle Flash"));
     CHECK (store.getPlaylistName (4) == "Muzzle Flash");
+    CHECK (store.getLaneId (4) == customLaneId);
 
-    // Duplicate names are made unique rather than silently colliding.
-    CHECK (store.renamePlaylist (5, "Muzzle Flash"));
-    CHECK (store.getPlaylistName (5) != "Muzzle Flash");
+    // A duplicate custom name is rejected, not suffixed silently.
+    CHECK (! store.renamePlaylist (5, "Muzzle Flash"));
+    CHECK (store.getPlaylistName (5) == "Custom 2");
 
     CHECK (! store.removePlaylist (0));
     CHECK (store.removePlaylist (4));
     CHECK (store.getNumPlaylists() == 15);
-    CHECK (store.getPlaylistName (4) == "Muzzle Flash 2"); // shifted custom keeps its data
+    CHECK (store.getPlaylistName (4) == "Custom 2"); // shifted custom keeps its data and name
     CHECK (engine.getNumActivePlaylists() == 15);
 }
 
@@ -955,6 +1357,152 @@ void testPlaylistPersistence (const juce::File& dir)
     midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
     restored.processBlock (buffer, midi);
     CHECK (buffer.getMagnitude (0, 0, 128) > 0.0f);
+}
+
+void testPlaylistRenamePreservesRoutingAndRoundtrip (const juce::File& dir)
+{
+    auto hit = makeWav (dir, "rename_hit.wav", 48000.0, 4800, 0.3f, 2);
+    auto tail = makeWav (dir, "rename_tail.wav", 48000.0, 4800, 0.1f, 1);
+    CHECK (hit.existsAsFile() && tail.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    CHECK (store.addCustomPlaylist ("Muzzle") == 4);
+    store.addFiles (0, juce::StringArray { hit.getFullPathName() });
+    store.addFiles (4, juce::StringArray { tail.getFullPathName() });
+    store.applyEdit ({ { 0, 0 } }, EditField::Tune, 4.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Level, -6.0);
+    store.setPlaylistVolume (0, -3.0f);
+    store.setPlaylistPan (0, 0.35f);
+    store.setPlaylistOffsetMs (0, 100.0);
+    store.setPlaylistOffsetMs (4, 1500.0);
+    CHECK (store.addFxSlot (0, EffectType::saturation));
+    CHECK (store.addFxSlot (4, EffectType::comp3));
+
+    const auto* slot = store.getFxSlot (0, 0);
+    CHECK (slot != nullptr);
+
+    if (slot != nullptr)
+        CHECK (store.setFxParam (0, slot->id, 0, 30.0f));
+
+    const auto baseLaneId = store.getLaneId (0);
+    const auto customLaneId = store.getLaneId (4);
+
+    CHECK (store.renamePlaylist (0, "Impact"));
+    CHECK (store.renamePlaylist (1, "Transient")); // the old base name is now free
+    CHECK (store.renamePlaylist (4, "Muzzle Flash"));
+    CHECK (store.getLaneId (0) == baseLaneId);
+    CHECK (store.getLaneId (4) == customLaneId);
+    CHECK (! store.isCustomPlaylist (0));
+    CHECK (store.isCustomPlaylist (4));
+    CHECK (store.getNumFiles (0) == 1);
+    CHECK (store.getNumFiles (4) == 1);
+    CHECK (store.getNumFxSlots (0) == 1);
+    CHECK (store.getNumFxSlots (4) == 1);
+    CHECK_NEAR (store.getPlaylistVolumeDb (0), -3.0f);
+    CHECK_NEAR (store.getPlaylistPan (0), 0.35f);
+    CHECK_NEAR (store.getPlaylistOffsetMs (0), 100.0);
+    CHECK_NEAR (store.getPlaylistOffsetMs (4), 1500.0);
+
+    auto* hold = processor.getValueTreeState().getParameter (ShooterAudioProcessor::holdRepeatId);
+    CHECK (hold != nullptr);
+
+    if (hold != nullptr)
+        hold->setValueNotifyingHost (0.0f); // isolate the launch offsets
+
+    juce::MemoryBlock block;
+    processor.getStateInformation (block);
+
+    ShooterAudioProcessor restored;
+    restored.setStateInformation (block.getData(), (int) block.getSize());
+    auto& restoredStore = restored.getStore();
+
+    CHECK (restoredStore.getNumPlaylists() == 5);
+    CHECK (restoredStore.getPlaylistName (0) == "Impact");
+    CHECK (restoredStore.getPlaylistName (1) == "Transient");
+    CHECK (restoredStore.getPlaylistName (4) == "Muzzle Flash");
+    CHECK (restoredStore.getLaneId (0) == baseLaneId);
+    CHECK (restoredStore.getLaneId (4) == customLaneId);
+    CHECK (restoredStore.getNumFiles (0) == 1);
+    CHECK (restoredStore.getNumFiles (4) == 1);
+    CHECK (restoredStore.getNumFxSlots (0) == 1);
+    CHECK (restoredStore.getNumFxSlots (4) == 1);
+    CHECK_NEAR (restoredStore.getPlaylistVolumeDb (0), -3.0f);
+    CHECK_NEAR (restoredStore.getPlaylistPan (0), 0.35f);
+    CHECK_NEAR (restoredStore.getPlaylistOffsetMs (0), 100.0);
+    CHECK_NEAR (restoredStore.getPlaylistOffsetMs (4), 1500.0);
+
+    const auto* restoredEntry = restoredStore.getEntry (0, 0);
+    CHECK (restoredEntry != nullptr);
+
+    if (restoredEntry != nullptr)
+    {
+        CHECK_NEAR (restoredEntry->edit.tuneSemitones, 4.0f);
+        CHECK_NEAR (restoredEntry->edit.levelDb, -6.0f);
+        CHECK (restoredEntry->sample != nullptr);
+        CHECK (restoredEntry->sample->path == hit.getFullPathName());
+    }
+
+    // A MIDI note on the restored project still reaches both renamed lanes.
+    restored.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    buffer.clear();
+    midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+    restored.processBlock (buffer, midi);
+    CHECK (restored.getEngine().getPlayhead (baseLaneId) == 1u);
+    CHECK (restored.getEngine().getPlayhead (customLaneId) == 1u);
+
+    // Both renamed lanes have a 100 ms or longer launch delay, so the first
+    // block is silent; the base lane must sound before the 1500 ms custom lane.
+    CHECK (buffer.getMagnitude (0, 0, 512) == 0.0f);
+
+    juce::AudioBuffer<float> later (2, 512);
+    float heard = 0.0f;
+    juce::MidiBuffer none;
+    for (int block = 0; block < 11; ++block)
+    {
+        later.clear();
+        restored.processBlock (later, none);
+        heard = juce::jmax (heard, later.getMagnitude (0, 0, 512));
+    }
+    CHECK (heard > 0.0f); // 100 ms = 4800 samples, at least one block past the first
+
+    // The same renamed kit survives a preset save/load in a fresh instance.
+    const auto presetRoot = dir.getChildFile ("RenamePresets");
+    PresetLibrary library (presetRoot);
+    const auto saved = library.save ("User", "Renamed Kit", processor.createPresetState());
+    CHECK (saved.wasOk());
+    const auto presets = library.scan();
+    CHECK (presets.size() == 1);
+
+    if (! presets.isEmpty())
+    {
+        ShooterAudioProcessor presetRestored;
+        presetRestored.getPresetLibrary().setRootDirectory (presetRoot);
+        CHECK (presetRestored.loadPreset (presets[0].file).wasOk());
+        auto& presetStore = presetRestored.getStore();
+
+        CHECK (presetStore.getNumPlaylists() == 5);
+        CHECK (presetStore.getPlaylistName (0) == "Impact");
+        CHECK (presetStore.getPlaylistName (1) == "Transient");
+        CHECK (presetStore.getPlaylistName (4) == "Muzzle Flash");
+        CHECK (presetStore.getLaneId (0) == baseLaneId);
+        CHECK (presetStore.getLaneId (4) == customLaneId);
+        CHECK (presetStore.getNumFiles (0) == 1);
+        CHECK (presetStore.getNumFxSlots (0) == 1);
+        CHECK (presetStore.getNumFxSlots (4) == 1);
+        CHECK_NEAR (presetStore.getPlaylistOffsetMs (4), 1500.0);
+
+        presetRestored.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> presetBuffer (2, 512);
+        presetBuffer.clear();
+        juce::MidiBuffer presetMidi;
+        presetMidi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+        presetRestored.processBlock (presetBuffer, presetMidi);
+        CHECK (presetRestored.getEngine().getPlayhead (baseLaneId) == 1u);
+        CHECK (presetRestored.getEngine().getPlayhead (customLaneId) == 1u);
+    }
 }
 
 // Generated by the actual v0.1 processor (v0.1 build) and pasted verbatim.
@@ -2548,7 +3096,8 @@ void testEditorLayoutGeometry()
             CHECK (card->getHeaderBounds().contains (card->getMoveLaterButton().getBounds()));
             CHECK (card->getHeaderBounds().contains (card->getRemoveButton().getBounds()));
 
-            const auto expectedParams = getEffectDescriptor (card->getType()).numParams;
+            const auto expectedParams = getEffectDescriptorForModel (
+                card->getType(), slot != nullptr ? slot->modelVersion : 0).numParams;
             CHECK (card->getNumParamControls() == expectedParams);
 
             // No control may leave the card, and every knob keeps a usable size,
@@ -2652,6 +3201,9 @@ void testEditorChainGestures()
         return;
 
     CHECK (card->getType() == EffectType::disperser);
+    CHECK (card->getModelVersion() == 1);
+    CHECK (card->getNumParamControls() == 4);
+    CHECK (card->getParamSlider (3).getRange().getEnd() == 16.0);
     CHECK (editor->getSelectedRackSlot() == card->getSlotId());
     CHECK (card->getRight() <= chain.getVisibleCardsWidth());
 
@@ -3611,6 +4163,776 @@ void testEditorDesignLayoutAtTwoWidths (const juce::File& dir)
 
 } // namespace
 
+juce::String kitSignature (const juce::ValueTree& preset)
+{
+    juce::String signature;
+
+    for (const auto& child : preset)
+        if (child.hasType ("PARAMETERS") || child.hasType ("PLAYLISTS"))
+            if (auto xml = child.createXml())
+                signature += xml->toString();
+
+    return signature;
+}
+
+juce::File fileForId (const PresetLibrary& library, const juce::String& id)
+{
+    for (const auto& preset : library.scan())
+        if (preset.id == id)
+            return preset.file;
+
+    return {};
+}
+
+bool infoForId (const PresetLibrary& library, const juce::String& id, PresetInfo& info)
+{
+    for (const auto& preset : library.scan())
+        if (preset.id == id)
+        {
+            info = preset;
+            return true;
+        }
+
+    return false;
+}
+
+juce::ValueTree makePresetBrowserKit (const juce::File& dir, double rateHz = 12.0)
+{
+    auto hit = makeWav (dir, "pb_hit.wav", 48000.0, 240, 0.3f, 2);
+    auto body = makeWav (dir, "pb_body.wav", 48000.0, 320, 0.12f, 1);
+    CHECK (hit.existsAsFile() && body.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    auto& store = processor.getStore();
+    store.addFiles (0, juce::StringArray { hit.getFullPathName() });
+    store.addFiles (1, juce::StringArray { body.getFullPathName() });
+    store.applyEdit ({ { 0, 0 } }, EditField::Tune, 4.0);
+    store.applyEdit ({ { 0, 0 } }, EditField::Level, -3.0);
+    store.setPlaylistVolume (1, -3.5f);
+    store.setPlaylistPan (1, 0.25f);
+    store.addFxSlot (1, EffectType::saturation);
+
+    if (auto* slot = store.getFxSlot (1, 0))
+        store.setFxParam (1, slot->id, 0, 60.0f);
+
+    auto* rate = processor.getValueTreeState().getParameter (ShooterAudioProcessor::rateId);
+    rate->setValueNotifyingHost (rate->convertTo0to1 ((float) rateHz));
+
+    return processor.createPresetState();
+}
+
+void testPresetBrowserLibraryOperations()
+{
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                         .getChildFile ("ShooterVST-preset-browser-"
+                                        + juce::String::toHexString (juce::Time::currentTimeMillis()));
+    dir.createDirectory();
+
+    const auto root = dir.getChildFile ("Library");
+    PresetLibrary library (root);
+    const auto creations = juce::String ("Cr")
+        + juce::String::charToString ((juce::juce_wchar) 0x00e9) + "ations";
+
+    // Empty onboarding: the synthetic root collection exists, nothing else.
+    auto collections = library.listCollections();
+    CHECK (collections.size() == 1);
+    CHECK (collections[0].id == "root" && collections[0].presetCount == 0);
+
+    // Empty collections are real and listed.
+    auto empty = library.createCollection ("Empty Folder");
+    CHECK (empty.ok && empty.id == "folder:Empty Folder");
+    CHECK (root.getChildFile ("Empty Folder").isDirectory());
+    CHECK (library.createCollection ("Empty Folder").error == PresetError::collision);
+    CHECK (library.createCollection ("CON").error == PresetError::reservedName);
+    CHECK (library.createCollection ("../Escape").error == PresetError::invalidName);
+    CHECK (! dir.getChildFile ("Escape").exists());
+    CHECK (library.createCollection (creations).ok);
+    CHECK (root.getChildFile (creations).isDirectory());
+
+    collections = library.listCollections();
+    CHECK (collections.size() == 3);
+    CHECK (collections[0].id == "root");
+    CHECK (collections[1].name == creations || collections[2].name == creations);
+
+    const auto kit = makePresetBrowserKit (dir);
+    const auto signature = kitSignature (kit);
+    CHECK (! signature.isEmpty());
+
+    auto saved = library.saveAs ("folder:Empty Folder", "Heavy Hit", kit, false);
+    CHECK (saved.ok);
+    CHECK (saved.id.startsWith ("folder:Empty Folder/"));
+    CHECK (saved.collection == "Empty Folder");
+
+    auto sourceFile = fileForId (library, saved.id);
+    CHECK (sourceFile.existsAsFile());
+    const auto sourceText = sourceFile.loadFileAsString();
+    CHECK (sourceText.isNotEmpty());
+
+    // Existing names are reported, never overwritten silently.
+    const auto collision = library.saveAs ("folder:Empty Folder", "Heavy Hit", kit, false);
+    CHECK (collision.error == PresetError::collision);
+    CHECK (library.scan().size() == 1);
+    CHECK (sourceFile.loadFileAsString() == sourceText);
+
+    // Strict names: trailing spaces, separators and reserved names are refused.
+    CHECK (library.saveAs ("folder:Empty Folder", "Heavy Hit ", kit, false).error
+           == PresetError::invalidName);
+    CHECK (library.saveAs ("folder:Empty Folder", "Bad/Name", kit, false).error
+           == PresetError::invalidName);
+    CHECK (library.saveAs ("folder:..", "Escape", kit, false).error == PresetError::invalidId);
+    CHECK (library.saveAs ("root", "../Escape", kit, false).error == PresetError::invalidName);
+
+    // Explicit overwrite is allowed; the file count does not grow.
+    auto overwriteKit = makePresetBrowserKit (dir, 18.0);
+    auto overwritten = library.saveAs ("folder:Empty Folder", "Heavy Hit", overwriteKit, true);
+    CHECK (overwritten.ok && overwritten.id == saved.id);
+    CHECK (library.scan().size() == 1);
+    CHECK (sourceFile.loadFileAsString() != sourceText);
+
+    // Restore the original for the rest of the scenario.
+    CHECK (library.saveAs ("folder:Empty Folder", "Heavy Hit", kit, true).ok);
+
+    // Root-level legacy files are the Unfiled collection and use a distinct id.
+    auto loose = library.saveAs ("root", "Loose Kit", kit, false);
+    CHECK (loose.ok && loose.id == "root:Loose Kit.shkpreset");
+    CHECK (root.getChildFile ("Loose Kit.shkpreset").existsAsFile());
+    CHECK (library.listCollections()[0].presetCount == 1);
+
+    PresetInfo looseInfo;
+    CHECK (infoForId (library, loose.id, looseInfo));
+    CHECK (looseInfo.collection == "Unfiled" && looseInfo.isRootLevel);
+
+    // Duplicate: complete kit and deterministic safe names, no overwrite.
+    auto copy1 = library.duplicate (saved.id);
+    CHECK (copy1.ok && copy1.name == "Heavy Hit Copy");
+    CHECK (copy1.id != saved.id);
+    CHECK (library.scan().size() == 3);
+
+    auto copy2 = library.duplicate (saved.id);
+    CHECK (copy2.ok && copy2.name == "Heavy Hit Copy 2");
+    CHECK (library.scan().size() == 4);
+
+    juce::ValueTree originalTree, copyTree;
+    CHECK (library.load (sourceFile, originalTree).wasOk());
+    CHECK (library.load (fileForId (library, copy1.id), copyTree).wasOk());
+    CHECK (kitSignature (originalTree) == kitSignature (copyTree));
+    CHECK (sourceFile.loadFileAsString() == sourceText);
+
+    // Rename keeps the kit and reports a collision instead of replacing.
+    auto renamed = library.rename (saved.id, "Heavy Impact");
+    CHECK (renamed.ok && renamed.name == "Heavy Impact");
+    CHECK (! sourceFile.existsAsFile());
+    CHECK (fileForId (library, renamed.id).existsAsFile());
+
+    auto renameCollision = library.rename (copy1.id, "Heavy Impact");
+    CHECK (renameCollision.error == PresetError::collision);
+    CHECK (fileForId (library, copy1.id).existsAsFile());
+    CHECK (fileForId (library, renamed.id).existsAsFile());
+
+    // Move between collections changes identity but preserves kit and metadata.
+    auto moved = library.move (renamed.id, "folder:" + creations);
+    CHECK (moved.ok);
+    CHECK (moved.collection == creations);
+    CHECK (moved.id != renamed.id);
+    CHECK (! fileForId (library, renamed.id).existsAsFile());
+    CHECK (fileForId (library, moved.id).existsAsFile());
+
+    // Duplicate names in different collections are distinct, addressable rows.
+    auto sameNameOther = library.saveAs ("folder:Empty Folder", "Heavy Impact", kit, false);
+    CHECK (sameNameOther.ok);
+    CHECK (sameNameOther.id != moved.id);
+    CHECK (fileForId (library, sameNameOther.id).existsAsFile());
+
+    juce::Array<PresetInfo> heavyImpact;
+    for (const auto& preset : library.scan())
+        if (preset.name == "Heavy Impact")
+            heavyImpact.add (preset);
+
+    CHECK (heavyImpact.size() == 2);
+    CHECK (heavyImpact[0].collection != heavyImpact[1].collection);
+
+    // Moving onto an existing name is refused and preserves both files.
+    auto moveCollision = library.move (sameNameOther.id, "folder:" + creations);
+    CHECK (moveCollision.error == PresetError::collision);
+    CHECK (fileForId (library, sameNameOther.id).existsAsFile());
+    CHECK (fileForId (library, moved.id).existsAsFile());
+
+    // Metadata is persisted beside the kit and does not touch audio references.
+    auto beforeMetadataTree = juce::ValueTree();
+    CHECK (library.load (fileForId (library, moved.id), beforeMetadataTree).wasOk());
+    const auto beforeSignature = kitSignature (beforeMetadataTree);
+
+    PresetMetadata metadata;
+    metadata.tags.add ("impact");
+    metadata.tags.add ("Metal");
+    metadata.tags.add ("impact");
+    metadata.favorite = true;
+    metadata.author = "Arthur";
+    metadata.description = "Fixture metadata, not user content.";
+
+    const auto metaResult = library.updateMetadata (moved.id, metadata);
+    CHECK (metaResult.ok);
+
+    PresetLibrary reopened (root);
+    PresetInfo metaInfo;
+    CHECK (infoForId (reopened, moved.id, metaInfo));
+    CHECK (metaInfo.favorite);
+    CHECK (metaInfo.tags.size() == 2);
+    CHECK (metaInfo.tags[0] == "impact" && metaInfo.tags[1] == "Metal");
+    CHECK (metaInfo.author == "Arthur");
+    CHECK (metaInfo.description.startsWith ("Fixture metadata"));
+
+    juce::ValueTree afterMetadataTree;
+    CHECK (reopened.load (fileForId (reopened, moved.id), afterMetadataTree).wasOk());
+    CHECK (kitSignature (afterMetadataTree) == beforeSignature);
+
+    const auto metadataFile = fileForId (reopened, moved.id);
+    const auto metadataText = metadataFile.loadFileAsString();
+
+    PresetMetadata tooMany;
+    for (int i = 0; i < 9; ++i)
+        tooMany.tags.add ("tag" + juce::String (i));
+    CHECK (reopened.updateMetadata (moved.id, tooMany).error == PresetError::invalidName);
+    CHECK (metadataFile.loadFileAsString() == metadataText);
+
+    PresetMetadata badTag;
+    badTag.tags.add ("bad/tag");
+    CHECK (reopened.updateMetadata (moved.id, badTag).error == PresetError::invalidName);
+    CHECK (metadataFile.loadFileAsString() == metadataText);
+
+    // Offset is part of the kit tree and survives duplicate, move, rename and
+    // metadata edits. The bridge/audio backend supplies the actual values.
+    auto offsetKit = kit.createCopy();
+    if (auto lists = offsetKit.getChildWithName ("PLAYLISTS"); lists.isValid())
+        if (auto firstLane = lists.getChild (0); firstLane.isValid())
+            firstLane.setProperty ("offsetMs", 1500.0, nullptr);
+
+    auto offsetSaved = library.saveAs ("folder:Empty Folder", "Offset Kit", offsetKit, false);
+    CHECK (offsetSaved.ok);
+
+    auto offsetCopy = library.duplicate (offsetSaved.id);
+    CHECK (offsetCopy.ok);
+
+    juce::ValueTree offsetTree;
+    CHECK (library.load (fileForId (library, offsetCopy.id), offsetTree).wasOk());
+    CHECK ((double) offsetTree.getChildWithName ("PLAYLISTS").getChild (0)
+               .getProperty ("offsetMs", 0.0) == 1500.0);
+
+    auto offsetMoved = library.move (offsetCopy.id, "root");
+    CHECK (offsetMoved.ok);
+    auto offsetRenamed = library.rename (offsetMoved.id, "Offset Renamed");
+    CHECK (offsetRenamed.ok);
+    CHECK (library.updateMetadata (offsetRenamed.id, metadata).ok);
+    CHECK (library.load (fileForId (library, offsetRenamed.id), offsetTree).wasOk());
+    CHECK ((double) offsetTree.getChildWithName ("PLAYLISTS").getChild (0)
+               .getProperty ("offsetMs", 0.0) == 1500.0);
+
+    auto badOffset = offsetKit.createCopy();
+    if (auto lists = badOffset.getChildWithName ("PLAYLISTS"); lists.isValid())
+        if (auto firstLane = lists.getChild (0); firstLane.isValid())
+            firstLane.setProperty ("offsetMs", 3001.0, nullptr);
+
+    juce::String offsetError;
+    CHECK (! PresetLibrary::validate (badOffset, offsetError));
+    CHECK (offsetError.contains ("offset"));
+    CHECK (library.saveAs ("folder:Empty Folder", "Bad Offset", badOffset, false).error
+           == PresetError::invalidPreset);
+
+    // Empty collection remains listed after its last preset moves out.
+    auto tempCollection = library.createCollection ("Temp");
+    CHECK (tempCollection.ok);
+    CHECK (library.createCollection ("Temp 2").ok);
+    CHECK (library.renameCollection ("folder:Temp 2", "Temp").error == PresetError::collision);
+    CHECK (root.getChildFile ("Temp 2").isDirectory());
+    auto tempPreset = library.saveAs ("folder:Temp", "Temporary", kit, false);
+    CHECK (tempPreset.ok);
+    CHECK (library.move (tempPreset.id, "root").ok);
+
+    bool tempStillListed = false;
+    for (const auto& collection : library.listCollections())
+        if (collection.id == "folder:Temp")
+        {
+            tempStillListed = true;
+            CHECK (collection.presetCount == 0);
+        }
+    CHECK (tempStillListed);
+
+    // Rename an empty collection and verify it still exists under the new name.
+    auto renamedCollection = library.renameCollection ("folder:Temp", "Temp Renamed");
+    CHECK (renamedCollection.ok && renamedCollection.id == "folder:Temp Renamed");
+    CHECK (root.getChildFile ("Temp Renamed").isDirectory());
+    CHECK (! root.getChildFile ("Temp").exists());
+    CHECK (library.renameCollection ("root", "Nope").error == PresetError::invalidName);
+
+    // A real folder named Unfiled is disambiguated from root-level Unfiled.
+    CHECK (library.createCollection ("Unfiled").ok);
+    auto inUnfiledFolder = library.saveAs ("folder:Unfiled", "Folder Kit", kit, false);
+    CHECK (inUnfiledFolder.ok);
+
+    bool sawPseudo = false, sawReal = false;
+    for (const auto& collection : library.listCollections())
+        if (collection.id == "root")
+        {
+            sawPseudo = true;
+            CHECK (collection.name == "Unfiled (root)");
+        }
+        else if (collection.id == "folder:Unfiled")
+        {
+            sawReal = true;
+            CHECK (collection.name == "Unfiled");
+        }
+    CHECK (sawPseudo && sawReal);
+
+    PresetInfo rootInfo, folderInfo;
+    CHECK (infoForId (library, loose.id, rootInfo));
+    CHECK (infoForId (library, inUnfiledFolder.id, folderInfo));
+    CHECK (rootInfo.collection == "Unfiled (root)");
+    CHECK (folderInfo.collection == "Unfiled");
+    CHECK (rootInfo.id != folderInfo.id);
+
+    // Legacy 0.3.12 save path still works and old files without METADATA load.
+    CHECK (library.save ("User", "Legacy Kit", kit).wasOk());
+    PresetInfo legacyInfo;
+    bool foundLegacy = false;
+    for (const auto& preset : library.scan())
+        if (preset.collection == "User" && preset.name == "Legacy Kit")
+        {
+            legacyInfo = preset;
+            foundLegacy = true;
+        }
+    CHECK (foundLegacy && legacyInfo.valid);
+    CHECK (legacyInfo.tags.isEmpty() && ! legacyInfo.favorite);
+
+    auto legacyMetadata = library.updateMetadata (legacyInfo.id, metadata);
+    CHECK (legacyMetadata.ok);
+    CHECK (infoForId (library, legacyInfo.id, legacyInfo));
+    CHECK (legacyInfo.tags.size() == 2);
+
+    juce::ValueTree legacyTree;
+    CHECK (library.load (legacyInfo.file, legacyTree).wasOk());
+    CHECK ((int) legacyTree.getProperty ("version") == PresetLibrary::formatVersion);
+    CHECK (kitSignature (legacyTree) == signature);
+
+    // Malformed metadata is tolerated on read and never breaks loading.
+    const auto malformedFile = root.getChildFile ("User").getChildFile ("Malformed.shkpreset");
+    malformedFile.replaceWithText (
+        "<SHOOTERKIT_PRESET version=\"1\"><PARAMETERS/><PLAYLISTS version=\"3\"/>"
+        "<METADATA version=\"1\"><TAG value=\"ok\"/>"
+        "<TAG value=\"this-tag-is-far-too-long-for-the-metadata-limit\"/>"
+        "</METADATA></SHOOTERKIT_PRESET>");
+    PresetInfo malformedInfo;
+    bool sawMalformed = false;
+    for (const auto& preset : library.scan())
+        if (preset.file == malformedFile)
+        {
+            malformedInfo = preset;
+            sawMalformed = true;
+        }
+    CHECK (sawMalformed && malformedInfo.valid);
+    CHECK (malformedInfo.tags.size() == 1 && malformedInfo.tags[0] == "ok");
+    CHECK (library.load (malformedFile, legacyTree).wasOk());
+
+    // Invalid XML is listed but rejected by load and duplicate.
+    const auto brokenFile = root.getChildFile ("User").getChildFile ("Broken.shkpreset");
+    brokenFile.replaceWithText ("this is not a preset");
+    PresetInfo brokenInfo;
+    bool sawBroken = false;
+    for (const auto& preset : library.scan())
+        if (preset.file == brokenFile)
+        {
+            brokenInfo = preset;
+            sawBroken = true;
+        }
+    CHECK (sawBroken && ! brokenInfo.valid);
+    CHECK (library.load (brokenFile, legacyTree).failed());
+    CHECK (library.duplicate (brokenInfo.id).error == PresetError::invalidPreset);
+
+    dir.deleteRecursively();
+}
+
+void testPresetBrowserIdentityAndSafety()
+{
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                         .getChildFile ("ShooterVST-preset-safety-"
+                                        + juce::String::toHexString (juce::Time::currentTimeMillis()));
+    dir.createDirectory();
+
+    const auto root = dir.getChildFile ("Library");
+    PresetLibrary library (root);
+    CHECK (library.createCollection ("A").ok);
+    CHECK (library.createCollection ("B").ok);
+
+    auto hit = makeWav (dir, "pb_identity.wav", 48000.0, 200, 0.2f, 2);
+    CHECK (hit.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    processor.getPresetLibrary().setRootDirectory (root);
+    processor.getStore().addFiles (0, juce::StringArray { hit.getFullPathName() });
+    processor.getStore().addFxSlot (0, EffectType::disperser);
+
+    auto saved = processor.saveCurrentPresetAs ("folder:A", "Kit One", false);
+    CHECK (saved.ok);
+    CHECK (processor.getCurrentPresetId() == saved.id);
+    CHECK (processor.getCurrentPresetName() == "Kit One");
+    CHECK (processor.getCurrentPresetCollection() == "A");
+
+    auto renamed = processor.renamePreset (saved.id, "Kit Renamed");
+    CHECK (renamed.ok);
+    CHECK (processor.getCurrentPresetId() == renamed.id);
+    CHECK (processor.getCurrentPresetName() == "Kit Renamed");
+
+    auto moved = processor.movePreset (renamed.id, "folder:B");
+    CHECK (moved.ok);
+    CHECK (processor.getCurrentPresetId() == moved.id);
+    CHECK (processor.getCurrentPresetCollection() == "B");
+
+    auto renamedCollection = processor.renamePresetCollection ("folder:B", "B Renamed");
+    CHECK (renamedCollection.ok);
+    CHECK (processor.getCurrentPresetCollection() == "B Renamed");
+    CHECK (processor.getCurrentPresetId().startsWith ("folder:B Renamed/"));
+
+    PresetInfo currentInfo;
+    CHECK (processor.getPresetLibrary().find (processor.getCurrentPresetId(), currentInfo).ok);
+    CHECK (currentInfo.name == "Kit Renamed");
+
+    // Metadata edits never reload or reset the current kit.
+    const auto playlistsBefore = processor.getStore().getNumPlaylists();
+    const auto fxBefore = processor.getStore().getNumFxSlots (0);
+    const auto* entryBefore = processor.getStore().getEntry (0, 0);
+    CHECK (entryBefore != nullptr);
+    const auto samplePathBefore = entryBefore != nullptr ? entryBefore->sample->path : juce::String();
+    const auto rateBefore = processor.getValueTreeState()
+                                .getRawParameterValue (ShooterAudioProcessor::rateId)->load();
+    const auto identityBeforeMetadata = processor.getCurrentPresetId();
+
+    PresetMetadata metadata;
+    metadata.tags.add ("impact");
+    metadata.favorite = true;
+    CHECK (processor.updatePresetMetadata (processor.getCurrentPresetId(), metadata).ok);
+    CHECK (processor.getStore().getNumPlaylists() == playlistsBefore);
+    CHECK (processor.getStore().getNumFxSlots (0) == fxBefore);
+    const auto* entryAfter = processor.getStore().getEntry (0, 0);
+    CHECK (entryAfter != nullptr);
+    CHECK ((entryAfter != nullptr ? entryAfter->sample->path : juce::String()) == samplePathBefore);
+    CHECK (processor.getCurrentPresetId() == identityBeforeMetadata);
+    CHECK (processor.getCurrentPresetName() == "Kit Renamed");
+    CHECK (std::abs (processor.getValueTreeState()
+                         .getRawParameterValue (ShooterAudioProcessor::rateId)->load()
+                     - rateBefore) < 0.001f);
+
+    // Host-state roundtrip preserves the explicit identity, including after a
+    // collection rename, and does not leak it into a saved preset tree.
+    juce::MemoryBlock state;
+    processor.getStateInformation (state);
+
+    ShooterAudioProcessor restored;
+    restored.getPresetLibrary().setRootDirectory (root);
+    restored.setStateInformation (state.getData(), (int) state.getSize());
+    CHECK (restored.getCurrentPresetId() == processor.getCurrentPresetId());
+    CHECK (restored.getCurrentPresetName() == "Kit Renamed");
+    CHECK (restored.getCurrentPresetCollection() == "B Renamed");
+
+    auto restoredPreset = restored.createPresetState();
+    CHECK (! restoredPreset.getChildWithName ("PARAMETERS")
+                 .hasProperty (ShooterAudioProcessor::statePresetId));
+    CHECK (! restoredPreset.hasProperty (ShooterAudioProcessor::statePresetId));
+
+    // Duplicate names across collections remain distinct.
+    auto sameInA = processor.saveCurrentPresetAs ("folder:A", "Shared Name", false);
+    CHECK (sameInA.ok);
+    auto sameInB = processor.saveCurrentPresetAs ("folder:B Renamed", "Shared Name", false);
+    CHECK (sameInB.ok);
+    CHECK (sameInA.id != sameInB.id);
+
+    auto loadA = processor.getPresetLibrary().find (sameInA.id, currentInfo);
+    CHECK (loadA.ok && currentInfo.collection == "A");
+    auto loadB = processor.getPresetLibrary().find (sameInB.id, currentInfo);
+    CHECK (loadB.ok && currentInfo.collection == "B Renamed");
+
+    // Traversal, wrong extensions and missing files are rejected.
+    PresetInfo rejected;
+    CHECK (! processor.getPresetLibrary().find ("root:../evil.shkpreset", rejected).ok);
+    CHECK (! processor.getPresetLibrary().find ("folder:../evil/x.shkpreset", rejected).ok);
+    CHECK (! processor.getPresetLibrary().find ("folder:A/../../evil.shkpreset", rejected).ok);
+    CHECK (! processor.getPresetLibrary().find ("folder:A/missing.shkpreset", rejected).ok);
+    CHECK (! processor.getPresetLibrary().find ("/tmp/evil.shkpreset", rejected).ok);
+    CHECK (processor.saveCurrentPresetAs ("folder:../Escape", "Evil", false).error
+           == PresetError::invalidId);
+    CHECK (! dir.getChildFile ("Escape").exists());
+
+    // Symlinked folders/files cannot expose or write outside the library.
+    const auto outside = dir.getChildFile ("Outside");
+    outside.createDirectory();
+    PresetLibrary outsideLibrary (outside);
+    auto outsidePreset = outsideLibrary.saveAs ("root", "Outside Evil", processor.createPresetState(), false);
+    CHECK (outsidePreset.ok);
+
+    const auto linkedFolder = root.getChildFile ("Linked");
+    const auto folderLinkMade = outside.createSymbolicLink (linkedFolder, false);
+
+    if (folderLinkMade && linkedFolder.isSymbolicLink())
+    {
+        CHECK (! processor.getPresetLibrary().find ("folder:Linked/Outside Evil.shkpreset", rejected).ok);
+        bool listed = false;
+        for (const auto& collection : processor.getPresetLibrary().listCollections())
+            if (collection.name == "Linked")
+                listed = true;
+        CHECK (! listed);
+        for (const auto& preset : processor.getPresetLibrary().scan())
+            CHECK (preset.collection != "Linked");
+    }
+
+    const auto linkedPreset = root.getChildFile ("Linked Evil.shkpreset");
+    const auto fileLinkMade = outside.getChildFile ("Outside Evil.shkpreset")
+                                  .createSymbolicLink (linkedPreset, false);
+
+    if (fileLinkMade && linkedPreset.isSymbolicLink())
+    {
+        CHECK (! processor.getPresetLibrary().find ("root:Linked Evil.shkpreset", rejected).ok);
+        for (const auto& preset : processor.getPresetLibrary().scan())
+            CHECK (preset.id != "root:Linked Evil.shkpreset");
+    }
+
+    // Old state without identity properties still loads and reports no preset.
+    ShooterAudioProcessor legacyState;
+    juce::ValueTree oldTree ("shooterKit");
+    oldTree.setProperty ("schema", 1, nullptr);
+    juce::MemoryBlock oldBlock;
+    if (auto xml = oldTree.createXml())
+        juce::AudioProcessor::copyXmlToBinary (*xml, oldBlock);
+    legacyState.setStateInformation (oldBlock.getData(), (int) oldBlock.getSize());
+    CHECK (legacyState.getCurrentPresetId().isEmpty());
+    CHECK (legacyState.getCurrentPresetName() == "No preset");
+
+    dir.deleteRecursively();
+}
+
+void testCombinedPresetModelRoundtrip()
+{
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                         .getChildFile ("ShooterVST-model-presets-"
+                                        + juce::String::toHexString (juce::Time::currentTimeMillis()));
+    dir.createDirectory();
+
+    const auto root = dir.getChildFile ("Library");
+    const auto sampleDir = dir.getChildFile ("Samples");
+    sampleDir.createDirectory();
+    const auto hit = makeWav (sampleDir, "model_hit.wav", 48000.0, 240, 0.3f, 2);
+    CHECK (hit.existsAsFile());
+
+    ShooterAudioProcessor processor;
+    processor.getPresetLibrary().setRootDirectory (root);
+    CHECK (processor.createPresetCollection ("Models").ok);
+    auto& store = processor.getStore();
+    store.addFiles (0, juce::StringArray { hit.getFullPathName() });
+    CHECK (store.addFxSlot (0, EffectType::disperser));
+
+    const auto* added = store.getFxSlot (0, 0);
+    CHECK (added != nullptr);
+
+    if (added == nullptr)
+    {
+        dir.deleteRecursively();
+        return;
+    }
+
+    const auto slotId = added->id;
+    CHECK (added->modelVersion == 1);
+    CHECK (store.setFxParam (0, slotId, 0, 24.0f));
+    CHECK (store.setFxParam (0, slotId, 1, 7000.0f));
+    CHECK (store.setFxParam (0, slotId, 2, 80.0f));
+    CHECK (store.setFxParam (0, slotId, 3, 12.0f));
+
+    const auto samplePath = store.getEntry (0, 0)->sample->path;
+    CHECK (processor.savePreset ("Models", "Measured Kit").wasOk());
+
+    auto currentId = processor.getCurrentPresetId();
+    auto currentName = processor.getCurrentPresetName();
+    CHECK (currentId.isNotEmpty());
+    CHECK (currentName == "Measured Kit");
+
+    // Metadata edits must not reload the kit, move the current identity or
+    // change the sample reference.
+    shooter::PresetMetadata metadata;
+    metadata.favorite = true;
+    metadata.author = "Test";
+    metadata.description = "Measured model preset";
+    metadata.tags.add ("measured");
+    CHECK (processor.updatePresetMetadata (currentId, metadata).ok);
+    CHECK (processor.getCurrentPresetId() == currentId);
+    CHECK (processor.getCurrentPresetName() == currentName);
+    CHECK (store.getNumFxSlots (0) == 1);
+    CHECK (store.getEntry (0, 0)->sample->path == samplePath);
+
+    CHECK (processor.createPresetCollection ("Moved").ok);
+    const auto renamedCurrent = processor.renamePreset (currentId, "Measured Kit Renamed");
+    CHECK (renamedCurrent.ok);
+    CHECK (processor.getCurrentPresetId() == renamedCurrent.id);
+    CHECK (processor.getCurrentPresetName() == "Measured Kit Renamed");
+    const auto movedCurrent = processor.movePreset (renamedCurrent.id, "folder:Moved");
+    CHECK (movedCurrent.ok);
+    CHECK (processor.getCurrentPresetId() == movedCurrent.id);
+    CHECK (processor.getCurrentPresetCollection() == "Moved");
+
+    currentId = movedCurrent.id;
+    currentName = "Measured Kit Renamed";
+
+    const auto* afterMetadata = store.getFxSlot (0, 0);
+    CHECK (afterMetadata != nullptr);
+
+    if (afterMetadata != nullptr)
+    {
+        CHECK (afterMetadata->modelVersion == 1);
+        CHECK_NEAR (afterMetadata->param (0), 24.0f);
+        CHECK_NEAR (afterMetadata->param (1), 7000.0f);
+        CHECK_NEAR (afterMetadata->param (2), 80.0f);
+        CHECK_NEAR (afterMetadata->param (3), 12.0f);
+    }
+
+    // Duplicate, move and rename keep the measured model and all four values.
+    const auto copy = processor.duplicatePreset (currentId, "folder:Models");
+    CHECK (copy.ok);
+    CHECK (processor.getCurrentPresetId() == currentId);
+    const auto moved = processor.movePreset (copy.id, "folder:Moved");
+    CHECK (moved.ok);
+    const auto renamed = processor.renamePreset (moved.id, "Measured Renamed");
+    CHECK (renamed.ok);
+
+    PresetInfo finalInfo;
+    CHECK (processor.getPresetLibrary().find (renamed.id, finalInfo).ok);
+    juce::ValueTree loaded;
+    CHECK (processor.getPresetLibrary().load (finalInfo.file, loaded).wasOk());
+
+    const auto loadedPlaylists = loaded.getChildWithName ("PLAYLISTS");
+
+    if (loadedPlaylists.isValid())
+    {
+        const auto loadedLane = loadedPlaylists.getChild (0);
+        const auto loadedFx = loadedLane.getChildWithName ("FXSLOT");
+        CHECK (loadedFx.isValid());
+        CHECK ((int) loadedFx.getProperty ("model", 0) == 1);
+        CHECK_NEAR ((float) (double) loadedFx.getProperty ("p0", 0.0), 24.0f);
+        CHECK_NEAR ((float) (double) loadedFx.getProperty ("p1", 0.0), 7000.0f);
+        CHECK_NEAR ((float) (double) loadedFx.getProperty ("p2", 0.0), 80.0f);
+        CHECK_NEAR ((float) (double) loadedFx.getProperty ("p3", 0.0), 12.0f);
+    }
+
+    Engine engine;
+    PlaylistStore restored (engine);
+    CHECK (restored.restoreState (loadedPlaylists));
+    const auto* restoredSlot = restored.getFxSlot (0, 0);
+    CHECK (restoredSlot != nullptr);
+
+    if (restoredSlot != nullptr)
+    {
+        CHECK (restoredSlot->modelVersion == 1);
+        CHECK_NEAR (restoredSlot->param (0), 24.0f);
+        CHECK_NEAR (restoredSlot->param (1), 7000.0f);
+        CHECK_NEAR (restoredSlot->param (2), 80.0f);
+        CHECK_NEAR (restoredSlot->param (3), 12.0f);
+    }
+
+    // A legacy three-parameter Disperser stays model 0; its absent model and
+    // missing p3 must not be silently converted to measured defaults.
+    auto legacyState = store.createState();
+    auto legacyLane = legacyState.getChild (0);
+
+    if (legacyLane.isValid())
+    {
+        auto legacyFx = legacyLane.getChildWithName ("FXSLOT");
+
+        if (legacyFx.isValid())
+        {
+            legacyFx.setProperty ("model", 0, nullptr);
+            legacyFx.setProperty ("p0", 50.0, nullptr);
+            legacyFx.setProperty ("p1", 1200.0, nullptr);
+            legacyFx.setProperty ("p2", 90.0, nullptr);
+            legacyFx.removeProperty ("p3", nullptr);
+        }
+    }
+
+    juce::ValueTree legacyPreset ("SHOOTERKIT_PRESET");
+    legacyPreset.setProperty ("version", 1, nullptr);
+    legacyPreset.addChild (legacyState.createCopy(), -1, nullptr);
+
+    PresetLibrary library (root);
+    CHECK (library.saveAs ("folder:Models", "Legacy Kit", legacyPreset, false).ok);
+    const auto legacyPresets = library.scan();
+    const PresetInfo* legacyInfo = nullptr;
+
+    for (const auto& preset : legacyPresets)
+        if (preset.name == "Legacy Kit")
+            legacyInfo = &preset;
+
+    CHECK (legacyInfo != nullptr);
+
+    if (legacyInfo != nullptr)
+    {
+        juce::ValueTree legacyLoaded;
+        CHECK (library.load (legacyInfo->file, legacyLoaded).wasOk());
+        Engine legacyEngine;
+        PlaylistStore legacyStore (legacyEngine);
+        CHECK (legacyStore.restoreState (legacyLoaded.getChildWithName ("PLAYLISTS")));
+        const auto* legacySlot = legacyStore.getFxSlot (0, 0);
+        CHECK (legacySlot != nullptr);
+
+        if (legacySlot != nullptr)
+        {
+            CHECK (legacySlot->modelVersion == 0);
+            CHECK_NEAR (legacySlot->param (0), 50.0f);
+            CHECK_NEAR (legacySlot->param (1), 1200.0f);
+            CHECK_NEAR (legacySlot->param (2), 90.0f);
+        }
+    }
+
+    // Model-aware preset validation rejects an impossible model and a
+    // non-finite measured parameter before any file is replaced.
+    auto badModel = loaded.createCopy();
+    auto badFx = badModel.getChildWithName ("PLAYLISTS").getChild (0).getChildWithName ("FXSLOT");
+    badFx.setProperty ("model", 2, nullptr);
+
+    if (badFx.getParent().isValid())
+        CHECK (library.saveAs ("folder:Models", "Bad Model", badModel, false).error
+               == PresetError::invalidPreset);
+
+    auto badValue = loaded.createCopy();
+    auto badValueFx = badValue.getChildWithName ("PLAYLISTS").getChild (0).getChildWithName ("FXSLOT");
+    badValueFx.setProperty ("p3", std::numeric_limits<double>::quiet_NaN(), nullptr);
+    CHECK (library.saveAs ("folder:Models", "Bad Value", badValue, false).error
+           == PresetError::invalidPreset);
+
+    // Out-of-range finite values are accepted for compatibility and clamped by
+    // the actual model-aware store descriptor on restore.
+    auto clampedState = loaded.createCopy();
+    auto clampedFx = clampedState.getChildWithName ("PLAYLISTS").getChild (0)
+                          .getChildWithName ("FXSLOT");
+    clampedFx.setProperty ("p0", 999.0, nullptr);
+    clampedFx.setProperty ("p1", 99999.0, nullptr);
+    clampedFx.setProperty ("p2", -5.0, nullptr);
+    clampedFx.setProperty ("p3", 99.0, nullptr);
+    const auto clampedSave = library.saveAs ("folder:Models", "Clamped Kit", clampedState, false);
+    CHECK (clampedSave.ok);
+    PresetInfo clampedInfo;
+    CHECK (library.find (clampedSave.id, clampedInfo).ok);
+    juce::ValueTree clampedLoaded;
+    CHECK (library.load (clampedInfo.file, clampedLoaded).wasOk());
+    Engine clampedEngine;
+    PlaylistStore clampedStore (clampedEngine);
+    CHECK (clampedStore.restoreState (clampedLoaded.getChildWithName ("PLAYLISTS")));
+    const auto* clampedSlot = clampedStore.getFxSlot (0, 0);
+    CHECK (clampedSlot != nullptr);
+
+    if (clampedSlot != nullptr)
+    {
+        CHECK_NEAR (clampedSlot->param (0), 32.0f);
+        CHECK_NEAR (clampedSlot->param (1), 20000.0f);
+        CHECK_NEAR (clampedSlot->param (2), 0.0f);
+        CHECK_NEAR (clampedSlot->param (3), 16.0f);
+    }
+
+    dir.deleteRecursively();
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
@@ -3627,9 +4949,14 @@ int main()
 
     std::cout << "Fixtures: " << dir.getFullPathName() << std::endl;
 
+    testEngineStackFootprint();
+    testHeldPreview (dir);
     testSimultaneousTrigger (dir);
     testIndependentRoundRobin (dir);
     testRepeatTiming (dir);
+    testRepeatIntervalAcrossHundredMs (dir);
+    testPlaylistModes (dir);
+    testPlaylistModePersistence (dir);
     testReleaseStopsNewHits (dir);
     testOneShotMode (dir);
     testEmptyPlaylistsIgnored (dir);
@@ -3658,6 +4985,7 @@ int main()
     testCustomPlaylistLimitsAndRename();
     testStoreEditsSharedFileIndependent (dir);
     testPlaylistPersistence (dir);
+    testPlaylistRenamePreservesRoutingAndRoundtrip (dir);
     testV1FixtureMigration (dir);
     testV1SwapPromotesToStereo (dir);
     testTransientDetectorKnownOnsets();
@@ -3682,6 +5010,13 @@ int main()
     testLegacyInvertStateWithoutPolarityUi (dir);
     testEditorSelectionCuesAtTwoWidths (dir);
     testEditorDesignLayoutAtTwoWidths (dir);
+    testPresetBrowserLibraryOperations();
+    testPresetBrowserIdentityAndSafety();
+    testCombinedPresetModelRoundtrip();
+
+    failures += shooter_audit::runOffsetTests (&check);
+    failures += shooter_audit::runEffectRegressionTests (&check);
+    failures += shooter_audit::runMeasuredDisperserTests (&check);
 
     std::cout << checks << " checks, " << failures << " failures" << std::endl;
 

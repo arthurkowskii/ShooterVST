@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -14,6 +15,16 @@ namespace shooter
 {
 constexpr int numDefaultPlaylists = 4;
 constexpr int maxPlaylists = 16;
+
+/** How a lane chooses its next sample. Sequence advances the lane's own
+    round-robin cursor; Random draws uniformly from the lane's item list on
+    every hit. Random may repeat the same sample consecutively. Switching back
+    to Sequence resumes at the cursor left untouched by Random. */
+enum class PlaylistMode
+{
+    sequence = 0,
+    random = 1
+};
 
 extern const char* const defaultPlaylistNames[numDefaultPlaylists];
 
@@ -105,6 +116,19 @@ public:
     /** Lane volume in dB (centre/unity at 0) and balance pan (-1..1). */
     void setLaneMix (int lane, float volumeDb, float pan) noexcept;
 
+    /** Per-lane launch delay in milliseconds (0..3000, clamped, non-finite
+        ignored). The value is captured when a shot is triggered and delays the
+        first sample of each voice on that lane relative to the shared hit.
+        Running voices are never moved. Real-time safe. */
+    void setLaneOffsetMs (int lane, double milliseconds) noexcept;
+    double getLaneOffsetMs (int lane) const noexcept;
+
+    /** Sequence/Random choice. The audio thread reads an atomic; Random uses a
+        per-lane xorshift-style generator with unbiased bounded indexing and no
+        allocation or lock. */
+    void setLaneMode (int lane, PlaylistMode mode) noexcept;
+    PlaylistMode getLaneMode (int lane) const noexcept;
+
     /** Stops this lane's voices, clears its snapshot and resets its DSP. Other
         lanes keep their voices and their FX state. */
     void releaseLane (int lane) noexcept;
@@ -115,6 +139,10 @@ public:
     void setRateHz (float hz) noexcept;
     void setGainDb (float db) noexcept;
 
+    /** Message-thread UI gate; consumed only by the audio callback. Uses an
+        internal note identity outside MIDI's 0..127 range. */
+    void setPreviewHeld (bool held) noexcept { previewRequested.store (held); }
+
     void process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi);
 
     // Introspection for tests / diagnostics (safe outside the callback).
@@ -123,6 +151,10 @@ public:
     float getLaneVolumeDb (int lane) const noexcept;
     float getLanePan (int lane) const noexcept;
     bool isLaneChainSlotActive (int lane, int slot) const noexcept;
+
+    /** Pending delayed lane triggers dropped because the fixed queue was full.
+        Zero for all settings inside the documented supported bound. */
+    uint32_t getDroppedPendingHits() const noexcept;
 
 private:
     struct Voice
@@ -134,6 +166,23 @@ private:
         int startFrame = 0;
         int endFrame = 0;
         bool active = false;
+    };
+
+    struct PendingHit
+    {
+        PlaybackItem item;
+        uint64_t dueSample = 0;
+        uint64_t sequence = 0;
+        int lane = 0;
+    };
+
+    struct PendingLater
+    {
+        bool operator() (const PendingHit& a, const PendingHit& b) const noexcept
+        {
+            return a.dueSample > b.dueSample
+                   || (a.dueSample == b.dueSample && a.sequence > b.sequence);
+        }
     };
 
     struct HeldNote
@@ -162,11 +211,21 @@ private:
 
         std::atomic<float> volumeDb { 0.0f };
         std::atomic<float> pan { 0.0f };
+        std::atomic<float> offsetMs { 0.0f };
+        std::atomic<int> mode { (int) PlaylistMode::sequence };
+
+        // Audio-thread only. Seeded per lane on construction; never touched by
+        // the message thread while audio runs.
+        uint64_t rngState = 0;
 
         juce::LinearSmoothedValue<float> gainL;
         juce::LinearSmoothedValue<float> gainR;
 
-        std::array<EffectState, maxFxSlots> fxStates;
+        // Allocated once on the message thread; stable pointer for the audio
+        // callback. Keeping the measured Disperser banks out of Engine makes
+        // Engine compact enough for ordinary Windows stacks and test frames.
+        std::unique_ptr<std::array<EffectState, maxFxSlots>> fxStates
+            = std::make_unique<std::array<EffectState, maxFxSlots>>();
     };
 
     void publishOrder (const int* ids, int count) noexcept;
@@ -175,6 +234,8 @@ private:
     void noteOff (int note);
     void triggerHit();
     void startVoice (const PlaybackItem& item, int lane);
+    void processPendingHits() noexcept;
+    void purgePendingHits (uint32_t laneMask) noexcept;
     void advanceHeldNotes();
     void applyLaneResetRequests() noexcept;
     void processChunk (juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
@@ -187,6 +248,24 @@ private:
 
     std::array<LaneRuntime, maxPlaylists> lanes;
     std::array<Voice, maxVoices> voices;
+
+    // Fixed pending-trigger heap, allocated in prepare(). The bound is derived
+    // from the supported UI range: 30 Hz repeat, 3000 ms offset, 16 lanes and
+    // 16 held notes. At 30 Hz there are 90 intervals in 3 s; the extra two
+    // entries per lane/note pair absorb scheduling-edge duplicates.
+    // 16 * 16 * 92 = 23552 entries. The heap uses only swap/compare
+    // operations and never allocates in the callback.
+    static constexpr int maxSupportedRateHz = 30;
+    static constexpr int maxOffsetMs = 3000;
+    static constexpr int maxPendingPerLaneNote =
+        (maxOffsetMs * maxSupportedRateHz + 999) / 1000 + 2;
+    static constexpr int maxPendingHits = maxPlaylists * maxHeldNotes * maxPendingPerLaneNote;
+    std::vector<PendingHit> pendingHits;
+    int pendingCount = 0;
+    uint64_t sampleClock = 0;
+    uint64_t pendingSequence = 0;
+    std::atomic<uint32_t> droppedPendingHits { 0 };
+
     std::array<HeldNote, maxHeldNotes> heldNotes;
     int voiceCursor = 0;
     int heldCursor = 0;
@@ -197,6 +276,8 @@ private:
     std::atomic<bool> explicitOrder { false };
 
     std::atomic<int> activePlaylists { numDefaultPlaylists };
+    std::atomic<bool> previewRequested { false };
+    bool previewActive = false;
     std::atomic<bool> repeatEnabled { true };
     std::atomic<float> rateHz { 8.0f };
     std::atomic<float> gainDb { 0.0f };
@@ -210,5 +291,11 @@ private:
     // callback never frees the vector it just stopped reading.
     std::vector<std::pair<uint32_t, std::shared_ptr<const Snapshot>>> retired;
 };
+
+// Regression guard: the measured Disperser state banks are heap-backed. Keep
+// Engine small enough that test and host frames fit the default 1 MiB Windows
+// stack even when several processors are alive in one scope.
+static_assert (sizeof (Engine) <= 64 * 1024,
+               "Engine grew beyond its compact stack budget; move large banks to heap");
 
 } // namespace shooter

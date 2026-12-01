@@ -215,6 +215,7 @@ public:
     static constexpr int addWidth = 152;
 
     static int getWidthForType (EffectType type);
+    static int getWidthForModel (EffectType type, int modelVersion);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -224,6 +225,7 @@ public:
     int getSlotId() const noexcept { return slotId; }
     int getPlaylistIndex() const noexcept { return playlist; }
     EffectType getType() const noexcept { return type; }
+    int getModelVersion() const noexcept { return modelVersion; }
     bool isBypassed() const noexcept { return bypassed; }
     int getNumParamControls() const noexcept { return (int) params.size(); }
 
@@ -255,6 +257,7 @@ private:
     int playlist;
     int slotId;
     EffectType type = EffectType::none;
+    int modelVersion = 0;
     bool bypassed = false;
     bool updating = false;
 

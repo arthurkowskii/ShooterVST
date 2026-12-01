@@ -50,8 +50,29 @@ public:
                              bool overwrite = false);
     juce::Result loadPreset (const juce::File& file);
 
+    /** Explicit preset identity. Names alone are not unique across collections,
+        so the opaque native id is authoritative. */
     juce::String getCurrentPresetName() const { return currentPresetName; }
     void setCurrentPresetName (const juce::String& name) { currentPresetName = name; }
+    juce::String getCurrentPresetId() const { return currentPresetId; }
+    void setCurrentPresetId (const juce::String& id) { currentPresetId = id; }
+    juce::String getCurrentPresetCollection() const { return currentPresetCollection; }
+    void setCurrentPresetCollection (const juce::String& collection)
+    {
+        currentPresetCollection = collection;
+    }
+
+    // The browser edits library files only. None of these apply audio state.
+    PresetResult saveCurrentPresetAs (const juce::String& collectionId,
+                                      const juce::String& name, bool overwrite);
+    PresetResult duplicatePreset (const juce::String& id,
+                                  const juce::String& targetCollectionId = {});
+    PresetResult renamePreset (const juce::String& id, const juce::String& newName);
+    PresetResult movePreset (const juce::String& id, const juce::String& targetCollectionId);
+    PresetResult updatePresetMetadata (const juce::String& id, const PresetMetadata& metadata);
+    PresetResult createPresetCollection (const juce::String& name);
+    PresetResult renamePresetCollection (const juce::String& collectionId,
+                                         const juce::String& newName);
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
@@ -60,12 +81,21 @@ public:
     static constexpr const char* gainId = "gainDb";
     static constexpr const char* playlistsNode = "PLAYLISTS";
 
+    static constexpr const char* statePresetId = "currentPresetId";
+    static constexpr const char* statePresetName = "currentPresetName";
+    static constexpr const char* statePresetCollection = "currentPresetCollection";
+
 private:
+    void adoptPresetIdentity (const PresetResult& result);
+    void applyIdentityPropertiesToApvts (bool present);
+
     Engine engine;
     PlaylistStore store;
     juce::AudioProcessorValueTreeState apvts;
     PresetLibrary presetLibrary;
+    juce::String currentPresetId;
     juce::String currentPresetName { "No preset" };
+    juce::String currentPresetCollection;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ShooterAudioProcessor)
 };
