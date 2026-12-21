@@ -88,6 +88,8 @@ void Engine::prepare (double newSampleRate, int maximumBlockSize)
 
 void Engine::reset()
 {
+    previewRequested.store (false);
+    previewActive = false;
     for (auto& v : voices)
         v = Voice {};
 
@@ -508,6 +510,17 @@ void Engine::processChunk (juce::AudioBuffer<float>& buffer, int startSample, in
         // Timers advance before MIDI is handled so a note-on's first
         // interval starts counting on the following sample.
         advanceHeldNotes();
+
+        if (startSample == 0 && i == 0)
+        {
+            const auto preview = previewRequested.load();
+            if (preview != previewActive)
+            {
+                previewActive = preview;
+                if (preview) noteOn (-2);
+                else noteOff (-2);
+            }
+        }
 
         const auto absolutePosition = startSample + i;
 

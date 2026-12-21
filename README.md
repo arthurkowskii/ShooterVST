@@ -175,7 +175,51 @@ The VST3 is written to
 `build/ShooterVST_artefacts/Release/VST3/Shooter Kit.vst3` (Linux `.so`,
 Windows `.vst3` with the same bundle layout).
 
+### HTML editor repair preview (0.3.12)
+
+Pass `-DSHOOTER_WEB_EDITOR=ON` in a separate build directory to compile the
+approved OpenVST artwork into the VST3. The checked-in HTML is the exact
+`.hermes/prototypes/shooter-kit.html` from OpenVST commit `a748cf7`.
+`ui/native-bridge.js` connects the design to the native processor rather than
+running the prototype's demo player or browser preset storage. The unflagged
+0.3.6 build continues to use the native JUCE controls.
+
+On Linux this requires `webkit2gtk-4.1` and `gtk+-x11-3.0` development packages.
+On Windows it requires the Edge WebView2 runtime and Microsoft WebView2 SDK
+(`-DJUCE_WEBVIEW2_PACKAGE_LOCATION=/path/to/parent/of/sdk-package`). If the
+platform backend is unavailable, the plugin uses the 0.3.6 editor.
+The approved CSS requests Satoshi from Fontshare; offline it uses its fallback.
+
+This is a preview, not a drop-in replacement for the installed Library build.
+Drop WAV, AIFF, FLAC or Ogg files onto a playlist (up to 32 MiB per file).
+Dropped files are copied into Shooter Kit's local `Imported Audio` folder so
+projects can reopen them. **+ Add** still references the original file directly.
+The host adapter uses a fluid layout at a minimum 900 x 720, without shrinking
+the entire page. The sample row is sized from its real editor controls (196 px
+at 900 x 720), and the FX strip reserves the height of its 190 px cards plus the
+horizontal scrollbar. Extra height goes to the playlist deck first, then to the
+sample and FX faces. Only overflowing playlists and FX chains scroll; the empty
+chain no longer forces a scrollbar. The version shown in the kit bar comes from
+`JucePlugin_VersionString` through the native snapshot, not a JavaScript
+constant. **Hold to fire** gates the native
+kit engine (all lanes, edits, FX and mixer), with an independent **Repeat while
+held** checkbox. Release, focus loss, editor destruction and a one-second
+heartbeat timeout stop new shots, leaving existing sample tails to finish.
+The host must keep processing the instrument for audition to sound.
+Single-sample local audition is still unavailable. Demo-only controls without
+a native equivalent remain disabled; this is not yet full feature parity.
+
 ## Verification
+
+`python3 tests/check_web_asset.py` verifies the original artwork. Run
+`python3 tests/check_web_bridge.py` to exercise the adapter in Chrome against
+stubbed JUCE IPC. `SHOOTER_SHOTS=/path python3 tests/check_web_screens.py`
+captures intentional single, multi, empty and full-chain states after the
+adapter reports ready at the emulated viewport; it requires the Python
+`websockets` package for the CDP screenshot. For an actual Linux REAPER UI capture run
+`bash tools/capture-web-reaper.sh /path/to/reaper /path/to/Shooter\ Kit.vst3 /path/to/output.png`
+with `TMPDIR` set to scratch. The script starts an isolated REAPER profile and
+never modifies the running REAPER session.
 
 ```sh
 ./build/shooter_tests

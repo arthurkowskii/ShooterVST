@@ -115,6 +115,10 @@ public:
     void setRateHz (float hz) noexcept;
     void setGainDb (float db) noexcept;
 
+    /** Message-thread UI gate; consumed only by the audio callback. Uses an
+        internal note identity outside MIDI's 0..127 range. */
+    void setPreviewHeld (bool held) noexcept { previewRequested.store (held); }
+
     void process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi);
 
     // Introspection for tests / diagnostics (safe outside the callback).
@@ -197,6 +201,8 @@ private:
     std::atomic<bool> explicitOrder { false };
 
     std::atomic<int> activePlaylists { numDefaultPlaylists };
+    std::atomic<bool> previewRequested { false };
+    bool previewActive = false;
     std::atomic<bool> repeatEnabled { true };
     std::atomic<float> rateHz { 8.0f };
     std::atomic<float> gainDb { 0.0f };

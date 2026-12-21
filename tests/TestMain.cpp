@@ -646,6 +646,43 @@ void testEditAppliesOnNextTrigger (const juce::File& dir)
     CHECK_NEAR (rest.left[5900], 0.4f);   // global 6000: next repeat hit
 }
 
+void testHeldPreview (const juce::File& dir)
+{
+    Engine engine;
+    engine.prepare (48000.0, 512);
+    engine.setRateHz (8.0f);
+    auto sample = loadSample (makeWav (dir, "held_preview.wav", 48000.0, 64, 0.2f));
+    engine.setPlaylist (0, makeSnapshot ({ itemFor (sample) }));
+    RenderOptions noMidi;
+    noMidi.noteOnAt = -1;
+    engine.setPreviewHeld (true);
+    const auto held = render (engine, 6001, noMidi);
+    CHECK_NEAR (held.left[0], 0.2f);
+    CHECK_NEAR (held.left[5999], 0.0f);
+    CHECK_NEAR (held.left[6000], 0.2f);
+    engine.setPreviewHeld (false);
+    const auto released = render (engine, 6500, noMidi);
+    CHECK_NEAR (released.left[0], 0.2f); // Existing tail is not cut.
+    CHECK_NEAR (released.left[5999], 0.0f);
+    engine.setPreviewHeld (true);
+    CHECK_NEAR (render (engine, 1, noMidi).left[0], 0.2f);
+    engine.reset();
+    CHECK_NEAR (render (engine, 6500, noMidi).left[6000], 0.0f);
+    engine.setRepeatEnabled (false);
+    engine.setPreviewHeld (true);
+    const auto single = render (engine, 6001, noMidi);
+    CHECK_NEAR (single.left[0], 0.2f);
+    CHECK_NEAR (single.left[6000], 0.0f);
+    engine.setPreviewHeld (false);
+    render (engine, 64, noMidi);
+    // Releasing the UI must not release a MIDI note of the same pitch.
+    engine.setRepeatEnabled (true);
+    engine.setPreviewHeld (true);
+    render (engine, 64, {});
+    engine.setPreviewHeld (false);
+    CHECK_NEAR (render (engine, 6001, noMidi).left[5936], 0.2f);
+}
+
 void testStoreEditLeavesRunningVoiceUntouched (const juce::File& dir)
 {
     ShooterAudioProcessor processor;
@@ -3627,6 +3664,7 @@ int main()
 
     std::cout << "Fixtures: " << dir.getFullPathName() << std::endl;
 
+    testHeldPreview (dir);
     testSimultaneousTrigger (dir);
     testIndependentRoundRobin (dir);
     testRepeatTiming (dir);
