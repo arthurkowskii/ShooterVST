@@ -9,11 +9,11 @@ namespace
 {
 constexpr float pi = 3.14159265358979323846f;
 
-const std::array<EffectDescriptor, 5>& descriptors()
+const std::array<EffectDescriptor, 6>& descriptors()
 {
-    static const std::array<EffectDescriptor, 5> table = []
+    static const std::array<EffectDescriptor, 6> table = []
     {
-        std::array<EffectDescriptor, 5> d {};
+        std::array<EffectDescriptor, 6> d {};
 
         d[0].type = EffectType::transientShaper;
         d[0].id = "transient";
@@ -57,15 +57,46 @@ const std::array<EffectDescriptor, 5>& descriptors()
         d[4].params[0] = { "drive", "DRIVE", 0.0f, 36.0f, 12.0f, 1.0f, "dB" };
         d[4].params[1] = { "mix", "MIX", 0.0f, 100.0f, 100.0f, 1.0f, "%" };
 
+        d[5].type = EffectType::noir;
+        d[5].id = "noir";
+        d[5].name = "Noir Print";
+        d[5].numParams = 3;
+        d[5].params[0] = { "drive", "DRIVE", 0, 24, 9, 1, "dB" };
+        d[5].params[1] = { "age", "AGE", 0, 100, 55, 1, "%" };
+        d[5].params[2] = { "mix", "MIX", 0, 100, 75, 1, "%" };
         return d;
     }();
 
     return table;
 }
 
+const EffectDescriptor& measuredDisperserDescriptor() noexcept
+{
+    static const EffectDescriptor descriptor = []
+    {
+        EffectDescriptor d;
+        d.type = EffectType::disperser;
+        d.id = "disperser";
+        d.name = "Disperser";
+        d.numParams = 4;
+        d.params[0] = { "amount", "AMOUNT", 0.0f, 32.0f, 16.0f, 1.0f, "stages" };
+        d.params[1] = { "freq", "FREQUENCY", 20.0f, 20000.0f, 200.0f, 0.25f, "Hz" };
+        d.params[2] = { "mix", "MIX", 0.0f, 100.0f, 100.0f, 1.0f, "%" };
+        d.params[3] = { "pinch", "PINCH", 0.5f, 16.0f, 0.5f, 1.0f, "Q" };
+        return d;
+    }();
+
+    return descriptor;
+}
+
 float sanitize (float value) noexcept
 {
     return std::isfinite (value) ? juce::jlimit (-8.0f, 8.0f, value) : 0.0f;
+}
+
+float finiteOr (float value, float fallback) noexcept
+{
+    return std::isfinite (value) ? value : fallback;
 }
 
 float mixCoefficient (double sampleRate, float seconds) noexcept
@@ -162,6 +193,42 @@ BiquadCoefficients makePeak (float gainDb, float frequency, double sampleRate)
              (float) (a1 / a0), (float) (a2 / a0) };
 }
 
+struct MeasuredAllpass
+{
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+
+    double process (DispBiquadState& state, double x) const noexcept
+    {
+        const auto y = b0 * x + state.z1;
+        state.z1 = b1 * x - a1 * y + state.z2;
+        state.z2 = b2 * x - a2 * y;
+
+        if (! std::isfinite (state.z1) || ! std::isfinite (state.z2))
+            state = {};
+
+        return std::isfinite (y) ? y : 0.0;
+    }
+};
+
+MeasuredAllpass makeMeasuredAllpass (double frequency, double q, double sampleRate)
+{
+    const auto nyquist = sampleRate * 0.49;
+    const auto f = juce::jlimit (20.0, juce::jmin (20000.0, nyquist), frequency);
+    const auto quality = juce::jlimit (0.5, 16.0, q);
+    const auto w = 2.0 * 3.14159265358979323846 * f / sampleRate;
+    const auto cw = std::cos (w);
+    const auto alpha = std::sin (w) / (2.0 * quality);
+    const auto a0 = 1.0 + alpha;
+
+    // RBJ allpass. At Q=.5 this is two real first-order sections; at higher Q
+    // the poles become complex. This is the topology fitted to the reference.
+    return { (1.0 - alpha) / a0,
+             (-2.0 * cw) / a0,
+             (1.0 + alpha) / a0,
+             (-2.0 * cw) / a0,
+             (1.0 - alpha) / a0 };
+}
+
 void processTransient (EffectState& state, const std::array<float, maxEffectParams>& params,
                        juce::AudioBuffer<float>& buffer, int numSamples)
 {
@@ -173,6 +240,7 @@ void processTransient (EffectState& state, const std::array<float, maxEffectPara
         return;
 
     const auto fastRelease = (float) std::exp (-1.0 / (state.sampleRate * 0.012));
+    const auto slowAttack = mixCoefficient (state.sampleRate, 0.020f);
     const auto slowRelease = (float) std::exp (-1.0 / (state.sampleRate * 0.160));
     const auto gainSmooth = mixCoefficient (state.sampleRate, 0.003f);
     const auto gateThreshold = 0.02f * (1.0f - sense) + 0.0004f;
@@ -186,16 +254,22 @@ void processTransient (EffectState& state, const std::array<float, maxEffectPara
         const auto dryR = sanitize (right[i]);
 
         auto envelopeStep = [] (float input, float& fastEnv, float& slowEnv,
-                                float fastReleaseCoef, float slowReleaseCoef)
+                                float fastReleaseCoef, float slowAttackCoef,
+                                float slowReleaseCoef)
         {
             const auto magnitude = std::abs (input);
             fastEnv = magnitude > fastEnv ? magnitude : fastEnv * fastReleaseCoef;
-            slowEnv = magnitude > slowEnv ? magnitude : slowEnv * slowReleaseCoef;
+
+            // The slow follower must not attack instantly: if both envelopes
+            // jump to the same peak, their difference is zero and the ATTACK
+            // control can never do anything on an isolated transient.
+            slowEnv = magnitude > slowEnv ? slowEnv + (magnitude - slowEnv) * slowAttackCoef
+                                          : slowEnv * slowReleaseCoef;
             return (fastEnv - slowEnv) / (slowEnv + 0.0015f);
         };
 
-        const auto ratioL = envelopeStep (dryL, state.fastL, state.slowL, fastRelease, slowRelease);
-        const auto ratioR = envelopeStep (dryR, state.fastR, state.slowR, fastRelease, slowRelease);
+        const auto ratioL = envelopeStep (dryL, state.fastL, state.slowL, fastRelease, slowAttack, slowRelease);
+        const auto ratioR = envelopeStep (dryR, state.fastR, state.slowR, fastRelease, slowAttack, slowRelease);
 
         auto gainFor = [attack, sustain, gateThreshold] (float ratio, float slowEnv)
         {
@@ -231,7 +305,11 @@ void processDisperser (EffectState& state, const std::array<float, maxEffectPara
     const auto nyquist = state.sampleRate * 0.45;
     const auto f = juce::jlimit (200.0, nyquist, (double) frequency);
     const auto t = std::tan (3.14159265358979323846 * f / state.sampleRate);
-    const auto base = juce::jlimit (-0.98, 0.98, (1.0 - t) / (1.0 + t));
+
+    // First-order allpass H(z) = (c + z^-1) / (1 + c z^-1). A negative c puts
+    // the phase transition (and the group-delay peak) at `frequency`; a
+    // positive c puts it near Nyquist, which made the control inaudible.
+    const auto base = juce::jlimit (-0.98, 0.98, (t - 1.0) / (t + 1.0));
     const auto coeff = (float) juce::jlimit (-0.98, 0.98, base * (double) amount);
     const auto mixSmooth = mixCoefficient (state.sampleRate, 0.005f);
 
@@ -266,9 +344,116 @@ void processDisperser (EffectState& state, const std::array<float, maxEffectPara
         state.mixSmooth += (mix - state.mixSmooth) * mixSmooth;
         const auto m = juce::jlimit (0.0f, 1.0f, state.mixSmooth);
 
-        left[i] = sanitize (dryL + (wetL - dryL) * m);
+        left[i] = sanitize ((float) (dryL + (wetL - dryL) * m));
         if (right != left)
-            right[i] = sanitize (dryR + (wetR - dryR) * m);
+            right[i] = sanitize ((float) (dryR + (wetR - dryR) * m));
+    }
+}
+
+void processDisperserMeasured (EffectState& state, const std::array<float, maxEffectParams>& params,
+                               juce::AudioBuffer<float>& buffer, int numSamples)
+{
+    const auto amount = juce::jlimit (0.0f, (float) maxDisperserStages,
+                                      finiteOr (params[0], 0.0f));
+    const auto targetCount = juce::jlimit (0, maxDisperserStages,
+                                           (int) std::lround (amount));
+    const auto frequency = juce::jlimit (20.0f, 20000.0f,
+                                         finiteOr (params[1], 200.0f));
+    const auto mix = juce::jlimit (0.0f, 100.0f, finiteOr (params[2], 100.0f)) / 100.0f;
+    const auto pinch = juce::jlimit (0.5f, 16.0f, finiteOr (params[3], 0.5f));
+
+    if (targetCount == 0 || mix < 0.001f)
+        return;
+
+    const auto nyquist = (float) juce::jmin (20000.0, state.sampleRate * 0.49);
+    const auto targetFrequency = juce::jlimit (20.0f, nyquist, frequency);
+    const auto targetQ = pinch;
+
+    if (state.dispMeasFreq < 0.0f)
+    {
+        // First measured block: adopt the target exactly, so a static setting
+        // starts at the reference coefficients rather than ramping from zero.
+        state.dispMeasFreq = targetFrequency;
+        state.dispMeasQ = targetQ;
+        state.dispMeasCount = targetCount;
+        state.dispMeasFadeRemaining = 0;
+        state.dispMeasFadeLength = 0;
+    }
+    else if (targetCount != state.dispMeasCount)
+    {
+        // Keep the old chain for a short crossfade. The current bank keeps its
+        // filter memory; only the newly active stages start from zero.
+        const auto old = makeMeasuredAllpass ((double) state.dispMeasFreq,
+                                      (double) state.dispMeasQ, state.sampleRate);
+        state.dispMeasPrevCoeffs = { old.b0, old.b1, old.b2, old.a1, old.a2 };
+        state.dispMeasPrev = state.dispMeas;
+        state.dispMeasPrevCount = state.dispMeasCount;
+        state.dispMeasCount = targetCount;
+        state.dispMeasFadeLength = juce::jmax (1, (int) std::lround (state.sampleRate * 0.010));
+        state.dispMeasFadeRemaining = state.dispMeasFadeLength;
+    }
+
+    // Smooth frequency and Q in parameter space, then derive stable RBJ
+    // coefficients from the smoothed values. Static runs settle immediately on
+    // the first block and then remain bit-stable for the same parameters.
+    const auto smooth = (float) (1.0 - std::exp (-(double) numSamples
+                                                 / (state.sampleRate * 0.020)));
+    state.dispMeasFreq += (targetFrequency - state.dispMeasFreq) * smooth;
+    state.dispMeasQ += (targetQ - state.dispMeasQ) * smooth;
+
+    const auto current = makeMeasuredAllpass ((double) state.dispMeasFreq,
+                                      (double) state.dispMeasQ, state.sampleRate);
+    const auto previous = MeasuredAllpass {
+        state.dispMeasPrevCoeffs[0], state.dispMeasPrevCoeffs[1],
+        state.dispMeasPrevCoeffs[2], state.dispMeasPrevCoeffs[3],
+        state.dispMeasPrevCoeffs[4]
+    };
+
+    auto* left = buffer.getWritePointer (0);
+    auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : left;
+    const auto mixSmooth = mixCoefficient (state.sampleRate, 0.005f);
+
+    auto processBank = [] (std::array<DispBiquadState, maxDisperserStages>& states,
+                           int count, const MeasuredAllpass& coefficients,
+                           double input) noexcept
+    {
+        auto wet = input;
+
+        for (int stage = 0; stage < count; ++stage)
+            wet = coefficients.process (states[(size_t) stage], wet);
+
+        return wet;
+    };
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const auto dryL = sanitize (left[i]);
+        const auto dryR = sanitize (right[i]);
+
+        auto wetL = processBank (state.dispMeas[0], state.dispMeasCount, current, dryL);
+        auto wetR = processBank (state.dispMeas[1], state.dispMeasCount, current, dryR);
+
+        if (state.dispMeasFadeRemaining > 0)
+        {
+            const auto previousL = processBank (state.dispMeasPrev[0],
+                                                state.dispMeasPrevCount, previous, dryL);
+            const auto previousR = processBank (state.dispMeasPrev[1],
+                                                state.dispMeasPrevCount, previous, dryR);
+            const auto t = 1.0f - (float) state.dispMeasFadeRemaining
+                                    / (float) state.dispMeasFadeLength;
+            wetL = previousL + (wetL - previousL) * t;
+            wetR = previousR + (wetR - previousR) * t;
+            --state.dispMeasFadeRemaining;
+        }
+
+        if (state.mixSmooth < 0.0f)
+            state.mixSmooth = mix;
+        state.mixSmooth += (mix - state.mixSmooth) * mixSmooth;
+        const auto m = juce::jlimit (0.0f, 1.0f, state.mixSmooth);
+
+        left[i] = sanitize ((float) (dryL + (wetL - dryL) * m));
+        if (right != left)
+            right[i] = sanitize ((float) (dryR + (wetR - dryR) * m));
     }
 }
 
@@ -395,9 +580,35 @@ void processComp3 (EffectState& state, const std::array<float, maxEffectParams>&
         state.mixSmooth += (mix - state.mixSmooth) * mixSmooth;
         const auto m = juce::jlimit (0.0f, 1.0f, state.mixSmooth);
 
-        left[i] = sanitize (dryL + (wetL - dryL) * m);
+        left[i] = sanitize ((float) (dryL + (wetL - dryL) * m));
         if (right != left)
-            right[i] = sanitize (dryR + (wetR - dryR) * m);
+            right[i] = sanitize ((float) (dryR + (wetR - dryR) * m));
+    }
+}
+
+// Parallel mono print. Shape the bandwidth on both sides of the nonlinearity.
+void processNoir (EffectState& s, const std::array<float, maxEffectParams>& p,
+                  juce::AudioBuffer<float>& buffer, int n) noexcept
+{
+    const auto pole = [&] (float hz) { return 1.0f - std::exp (-juce::MathConstants<float>::twoPi * hz / (float) s.sampleRate); };
+    const auto age = clampEffectParam (EffectType::noir, 1, p[1]) * 0.01f;
+    const auto drive = std::pow (10.0f, clampEffectParam (EffectType::noir, 0, p[0]) / 20.0f);
+    const auto trim = 1.0f / std::sqrt (drive);
+    const auto bass = pole (65 + age * 195), air = pole (8500 - age * 5600);
+    const auto mix = clampEffectParam (EffectType::noir, 2, p[2]) * 0.01f;
+    const auto smooth = mixCoefficient (s.sampleRate, 0.005f);
+    if (s.mixSmooth < 0) s.mixSmooth = mix;
+    auto* l = buffer.getWritePointer (0);
+    auto* r = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : l;
+    for (int i = 0; i < n; ++i)
+    {
+        const float a = sanitize (l[i]), b = sanitize (r[i]), mid = (a + b) * 0.5f;
+        s.noirBass += bass * (mid - s.noirBass);
+        s.noirAir += air * (mid - s.noirBass - s.noirAir);
+        s.noirPrint += air * (std::tanh (s.noirAir * drive) * trim - s.noirPrint);
+        s.mixSmooth += smooth * (mix - s.mixSmooth);
+        l[i] = a * (1 - s.mixSmooth) + s.noirPrint * s.mixSmooth;
+        r[i] = b * (1 - s.mixSmooth) + s.noirPrint * s.mixSmooth;
     }
 }
 
@@ -442,9 +653,9 @@ void processSaturation (EffectState& state, const std::array<float, maxEffectPar
         state.mixSmooth += (mix - state.mixSmooth) * mixSmooth;
         const auto m = juce::jlimit (0.0f, 1.0f, state.mixSmooth);
 
-        left[i] = sanitize (dryL + (wetL - dryL) * m);
+        left[i] = sanitize ((float) (dryL + (wetL - dryL) * m));
         if (right != left)
-            right[i] = sanitize (dryR + (wetR - dryR) * m);
+            right[i] = sanitize ((float) (dryR + (wetR - dryR) * m));
     }
 }
 } // namespace
@@ -456,6 +667,29 @@ const EffectDescriptor& getEffectDescriptor (EffectType type) noexcept
             return descriptor;
 
     return descriptors()[0];
+}
+
+const EffectDescriptor& getEffectDescriptorForModel (EffectType type, int modelVersion) noexcept
+{
+    if (type == EffectType::disperser && modelVersion >= 1)
+        return measuredDisperserDescriptor();
+
+    return getEffectDescriptor (type);
+}
+
+float clampEffectParamForModel (EffectType type, int modelVersion, int paramIndex, float value) noexcept
+{
+    const auto& descriptor = getEffectDescriptorForModel (type, modelVersion);
+
+    if (! juce::isPositiveAndBelow (paramIndex, descriptor.numParams))
+        return 0.0f;
+
+    const auto& info = descriptor.params[(size_t) paramIndex];
+
+    if (! std::isfinite (value))
+        return info.defaultValue;
+
+    return juce::jlimit (info.minValue, info.maxValue, value);
 }
 
 EffectType effectTypeFromId (const juce::String& id) noexcept
@@ -499,18 +733,20 @@ void resetEffect (EffectState& state) noexcept
 
 void processEffect (EffectState& state, EffectType type,
                     const std::array<float, maxEffectParams>& params,
-                    juce::AudioBuffer<float>& buffer, int numSamples) noexcept
+                    juce::AudioBuffer<float>& buffer, int numSamples,
+                    int modelVersion) noexcept
 {
     if (type == EffectType::none || numSamples <= 0 || buffer.getNumChannels() <= 0)
         return;
 
-    if (state.type != type)
+    if (state.type != type || state.modelVersion != modelVersion)
     {
         const auto rate = state.sampleRate;
         state = EffectState {};
         state.sampleRate = rate;
         state.mixSmooth = -1.0f;
         state.type = type;
+        state.modelVersion = modelVersion;
     }
 
     numSamples = juce::jmin (numSamples, buffer.getNumSamples());
@@ -518,9 +754,15 @@ void processEffect (EffectState& state, EffectType type,
     switch (type)
     {
         case EffectType::transientShaper: processTransient (state, params, buffer, numSamples); break;
-        case EffectType::disperser: processDisperser (state, params, buffer, numSamples); break;
+        case EffectType::disperser:
+            if (modelVersion >= 1)
+                processDisperserMeasured (state, params, buffer, numSamples);
+            else
+                processDisperser (state, params, buffer, numSamples);
+            break;
         case EffectType::eq3: processEq3 (state, params, buffer, numSamples); break;
         case EffectType::comp3: processComp3 (state, params, buffer, numSamples); break;
+        case EffectType::noir: processNoir (state, params, buffer, numSamples); break;
         case EffectType::saturation: processSaturation (state, params, buffer, numSamples); break;
         case EffectType::none: break;
     }

@@ -15,18 +15,50 @@ void panGains (float pan, float& left, float& right) noexcept
     left = p <= 0.0f ? 1.0f : 1.0f - p;
     right = p >= 0.0f ? 1.0f : 1.0f + p;
 }
+
+uint64_t nextRandomBits (uint64_t& state) noexcept
+{
+    // splitmix64: cheap, allocation-free and adequate for sample selection.
+    state += 0x9E3779B97F4A7C15ULL;
+    auto z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+uint32_t nextBounded (uint64_t& state, uint32_t bound) noexcept
+{
+    if (bound <= 1)
+        return 0;
+
+    // Rejection sampling removes the modulo bias. `threshold` is the number of
+    // low values that would make the final modulo non-uniform.
+    const auto threshold = (uint64_t) (0 - (uint64_t) bound) % bound;
+    uint64_t value = 0;
+
+    do
+        value = nextRandomBits (state);
+    while (value < threshold);
+
+    return (uint32_t) (value % bound);
+}
 } // namespace
 
 Engine::Engine()
 {
     gainSmoother.setCurrentAndTargetValue (1.0f);
 
+    const auto seed = (uint64_t) juce::Time::getHighResolutionTicks()
+                      ^ (uint64_t) (uintptr_t) this;
+
     for (int lane = 0; lane < maxPlaylists; ++lane)
     {
         lanes[(size_t) lane].gainL.setCurrentAndTargetValue (1.0f);
         lanes[(size_t) lane].gainR.setCurrentAndTargetValue (1.0f);
+        lanes[(size_t) lane].rngState =
+            seed + 0x9E3779B97F4A7C15ULL * (uint64_t) (lane + 1);
 
-        for (auto& state : lanes[(size_t) lane].fxStates)
+        for (auto& state : *lanes[(size_t) lane].fxStates)
             prepareEffect (state, 48000.0);
     }
 
@@ -57,7 +89,7 @@ void Engine::prepare (double newSampleRate, int maximumBlockSize)
         lane.gainL.setCurrentAndTargetValue (volume * left);
         lane.gainR.setCurrentAndTargetValue (volume * right);
 
-        for (auto& state : lane.fxStates)
+        for (auto& state : *lane.fxStates)
             prepareEffect (state, sampleRate);
 
         lane.resetMask.store (0, std::memory_order_relaxed);
@@ -70,6 +102,9 @@ void Engine::prepare (double newSampleRate, int maximumBlockSize)
 
     for (auto& buffer : laneBuffers)
         buffer.setSize (2, maxBlockSize, false, false, true);
+
+    pendingHits.resize ((size_t) maxPendingHits);
+    pendingCount = 0;
 
     killLaneMask.store (0);
 
@@ -88,6 +123,8 @@ void Engine::prepare (double newSampleRate, int maximumBlockSize)
 
 void Engine::reset()
 {
+    previewRequested.store (false);
+    previewActive = false;
     for (auto& v : voices)
         v = Voice {};
 
@@ -96,7 +133,7 @@ void Engine::reset()
 
     for (auto& lane : lanes)
     {
-        for (auto& state : lane.fxStates)
+        for (auto& state : *lane.fxStates)
             resetEffect (state);
 
         lane.nextIndex = 0;
@@ -104,6 +141,11 @@ void Engine::reset()
 
     for (auto& buffer : laneBuffers)
         buffer.clear();
+
+    pendingCount = 0;
+    sampleClock = 0;
+    pendingSequence = 0;
+    droppedPendingHits.store (0, std::memory_order_relaxed);
 
     voiceCursor = 0;
     heldCursor = 0;
@@ -214,6 +256,41 @@ void Engine::setLaneMix (int lane, float volumeDb, float pan) noexcept
     lanes[(size_t) lane].pan.store (juce::jlimit (-1.0f, 1.0f, pan), std::memory_order_relaxed);
 }
 
+void Engine::setLaneOffsetMs (int lane, double milliseconds) noexcept
+{
+    if (! juce::isPositiveAndBelow (lane, maxPlaylists))
+        return;
+
+    const auto value = std::isfinite (milliseconds)
+                           ? juce::jlimit (0.0, (double) maxOffsetMs, milliseconds) : 0.0;
+    lanes[(size_t) lane].offsetMs.store ((float) value, std::memory_order_relaxed);
+}
+
+double Engine::getLaneOffsetMs (int lane) const noexcept
+{
+    return juce::isPositiveAndBelow (lane, maxPlaylists)
+               ? (double) lanes[(size_t) lane].offsetMs.load (std::memory_order_relaxed)
+               : 0.0;
+}
+
+void Engine::setLaneMode (int lane, PlaylistMode mode) noexcept
+{
+    if (! juce::isPositiveAndBelow (lane, maxPlaylists))
+        return;
+
+    lanes[(size_t) lane].mode.store ((int) mode, std::memory_order_relaxed);
+}
+
+PlaylistMode Engine::getLaneMode (int lane) const noexcept
+{
+    if (! juce::isPositiveAndBelow (lane, maxPlaylists))
+        return PlaylistMode::sequence;
+
+    return lanes[(size_t) lane].mode.load (std::memory_order_relaxed)
+                   == (int) PlaylistMode::random
+               ? PlaylistMode::random : PlaylistMode::sequence;
+}
+
 void Engine::releaseLane (int lane) noexcept
 {
     if (! juce::isPositiveAndBelow (lane, maxPlaylists))
@@ -229,6 +306,8 @@ void Engine::releaseLane (int lane) noexcept
 
     setLaneChain (lane, FxChainSnapshot {}, 0xffu);
     setLaneMix (lane, 0.0f, 0.0f);
+    runtime.offsetMs.store (0.0f, std::memory_order_relaxed);
+    runtime.mode.store ((int) PlaylistMode::sequence, std::memory_order_relaxed);
 }
 
 float Engine::getLaneVolumeDb (int lane) const noexcept
@@ -349,8 +428,41 @@ void Engine::triggerHit()
         if (snapshot == nullptr || snapshot->items.empty())
             continue;
 
-        const auto index = (size_t) (runtime.nextIndex++ % (uint32_t) snapshot->items.size());
-        startVoice (snapshot->items[index], lane);
+        const auto itemCount = (uint32_t) snapshot->items.size();
+        const auto index = runtime.mode.load (std::memory_order_relaxed)
+                                   == (int) PlaylistMode::random
+                               ? (size_t) nextBounded (runtime.rngState, itemCount)
+                               : (size_t) (runtime.nextIndex++ % itemCount);
+
+        // The delay is captured now, at trigger time, and only affects the new
+        // hit. A later offset edit cannot move a hit that already fired.
+        const auto offsetMs = (double) runtime.offsetMs.load (std::memory_order_relaxed);
+        const auto delaySamples = offsetMs > 0.0
+                                      ? (int) std::llround (offsetMs * sampleRate / 1000.0)
+                                      : 0;
+
+        const auto& item = snapshot->items[index];
+
+        if (delaySamples <= 0 || pendingHits.empty())
+        {
+            startVoice (item, lane);
+        }
+        else if (pendingCount >= (int) pendingHits.size())
+        {
+            // Unsupported overflow (beyond 30 Hz, 3 s, 16 lanes and 16 held
+            // notes): drop the newest hit rather than stealing an older pending
+            // hit that is closer to its deadline. Exposed for diagnostics.
+            droppedPendingHits.fetch_add (1, std::memory_order_relaxed);
+        }
+        else
+        {
+            auto& hit = pendingHits[(size_t) pendingCount++];
+            hit.item = item;
+            hit.lane = lane;
+            hit.dueSample = sampleClock + (uint64_t) delaySamples;
+            hit.sequence = pendingSequence++;
+            std::push_heap (pendingHits.begin(), pendingHits.begin() + pendingCount, PendingLater {});
+        }
     }
 }
 
@@ -382,6 +494,49 @@ void Engine::startVoice (const PlaybackItem& item, int lane)
     voice.position = item.reverse ? (double) (endFrame - 1) : (double) startFrame;
     voice.increment = (sample.sourceSampleRate / sampleRate) * (double) item.pitchRatio;
     voice.active = true;
+}
+
+void Engine::processPendingHits() noexcept
+{
+    while (pendingCount > 0 && pendingHits[0].dueSample <= sampleClock)
+    {
+        std::pop_heap (pendingHits.begin(), pendingHits.begin() + pendingCount, PendingLater {});
+        --pendingCount;
+
+        const auto& hit = pendingHits[(size_t) pendingCount];
+        startVoice (hit.item, hit.lane);
+    }
+}
+
+void Engine::purgePendingHits (uint32_t laneMask) noexcept
+{
+    if (laneMask == 0 || pendingCount == 0)
+        return;
+
+    int write = 0;
+
+    for (int read = 0; read < pendingCount; ++read)
+    {
+        const auto lane = juce::jlimit (0, maxPlaylists - 1, pendingHits[(size_t) read].lane);
+
+        if ((laneMask & (1u << (uint32_t) lane)) != 0)
+            continue;
+
+        if (write != read)
+            pendingHits[(size_t) write] = pendingHits[(size_t) read];
+
+        ++write;
+    }
+
+    pendingCount = write;
+
+    if (pendingCount > 0)
+        std::make_heap (pendingHits.begin(), pendingHits.begin() + pendingCount, PendingLater {});
+}
+
+uint32_t Engine::getDroppedPendingHits() const noexcept
+{
+    return droppedPendingHits.load (std::memory_order_relaxed);
 }
 
 void Engine::advanceHeldNotes()
@@ -433,6 +588,8 @@ void Engine::handleMessage (const juce::MidiMessage& message, int)
         }
         for (auto& v : voices)
             v.active = false;
+
+        pendingCount = 0;
     }
 }
 
@@ -452,11 +609,13 @@ void Engine::applyLaneResetRequests() noexcept
             if (voice.active && voice.lane == lane)
                 voice.active = false;
 
-        for (auto& state : lanes[(size_t) lane].fxStates)
+        for (auto& state : *lanes[(size_t) lane].fxStates)
             resetEffect (state);
 
         laneBuffers[(size_t) lane].clear();
     }
+
+    purgePendingHits (mask);
 }
 
 void Engine::processChunk (juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
@@ -483,13 +642,13 @@ void Engine::processChunk (juce::AudioBuffer<float>& buffer, int startSample, in
         const auto chainIndex = runtime.publishedChain.load (std::memory_order_acquire);
         runtime.inUseChain.store (chainIndex, std::memory_order_release);
         chains[i] = &runtime.chains[(size_t) chainIndex];
-        states[i] = runtime.fxStates.data();
+        states[i] = runtime.fxStates->data();
 
         const auto resetMask = runtime.resetMask.exchange (0, std::memory_order_acquire);
 
         for (int bit = 0; bit < maxFxSlots; ++bit)
             if ((resetMask & (1u << (uint32_t) bit)) != 0)
-                resetEffect (runtime.fxStates[(size_t) bit]);
+                resetEffect ((*runtime.fxStates)[(size_t) bit]);
 
         const auto volume = juce::Decibels::decibelsToGain (
             juce::jlimit (-60.0f, 12.0f, runtime.volumeDb.load()));
@@ -505,9 +664,25 @@ void Engine::processChunk (juce::AudioBuffer<float>& buffer, int startSample, in
 
     for (int i = 0; i < numSamples; ++i)
     {
+        // Due pending hits activate before any new trigger at this sample, so
+        // an older pending hit cannot be stolen by a newer trigger in the same
+        // callback position.
+        processPendingHits();
+
         // Timers advance before MIDI is handled so a note-on's first
         // interval starts counting on the following sample.
         advanceHeldNotes();
+
+        if (startSample == 0 && i == 0)
+        {
+            const auto preview = previewRequested.load();
+            if (preview != previewActive)
+            {
+                previewActive = preview;
+                if (preview) noteOn (-2);
+                else noteOff (-2);
+            }
+        }
 
         const auto absolutePosition = startSample + i;
 
@@ -583,6 +758,8 @@ void Engine::processChunk (juce::AudioBuffer<float>& buffer, int startSample, in
             if (pastEnd)
                 voice.active = false;
         }
+
+        ++sampleClock;
     }
 
     auto* outLeft = buffer.getWritePointer (0, startSample);
@@ -616,7 +793,8 @@ void Engine::processChunk (juce::AudioBuffer<float>& buffer, int startSample, in
                 continue;
 
             const auto stateIndex = juce::jlimit (0, maxFxSlots - 1, slot.stateIndex);
-            processEffect (laneStates[stateIndex], slot.type, slot.params, laneBuffer, numSamples);
+            processEffect (laneStates[stateIndex], slot.type, slot.params, laneBuffer, numSamples,
+                           slot.modelVersion);
         }
 
         for (int i = 0; i < numSamples; ++i)

@@ -24,6 +24,9 @@ int main (int argc, char** argv)
         return 2;
     }
 
+    constexpr double probeSampleRate = 48000.0;
+    constexpr int probeBlockSize = 512;
+
     juce::ScopedJuceInitialiser_GUI juceInit;
     juce::AudioPluginFormatManager formats;
     juce::addDefaultFormatsToManager (formats);
@@ -43,7 +46,7 @@ int main (int argc, char** argv)
     }
 
     juce::String error;
-    auto instance = formats.createPluginInstance (*descriptions[0], 48000.0, 512, error);
+    auto instance = formats.createPluginInstance (*descriptions[0], probeSampleRate, probeBlockSize, error);
 
     if (instance == nullptr)
     {
@@ -68,9 +71,9 @@ int main (int argc, char** argv)
     }
 
     instance->enableAllBuses();
-    instance->prepareToPlay (512, 48000.0);
+    instance->prepareToPlay (probeSampleRate, probeBlockSize);
 
-    juce::AudioBuffer<float> buffer (2, 512);
+    juce::AudioBuffer<float> buffer (2, probeBlockSize);
     juce::MidiBuffer midi;
     midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
     buffer.clear();

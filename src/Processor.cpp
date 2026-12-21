@@ -68,6 +68,14 @@ void ShooterAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto tree = apvts.copyState();
 
+    // Identity lives at the host-state root, not inside a saved preset.
+    tree.removeProperty (statePresetId, nullptr);
+    tree.removeProperty (statePresetName, nullptr);
+    tree.removeProperty (statePresetCollection, nullptr);
+    tree.setProperty (statePresetId, currentPresetId, nullptr);
+    tree.setProperty (statePresetName, currentPresetName, nullptr);
+    tree.setProperty (statePresetCollection, currentPresetCollection, nullptr);
+
     for (int i = tree.getNumChildren(); --i >= 0;)
         if (tree.getChild (i).hasType (playlistsNode))
             tree.removeChild (i, nullptr);
@@ -90,6 +98,21 @@ void ShooterAudioProcessor::setStateInformation (const void* data, int sizeInByt
     if (! tree.isValid())
         return;
 
+    // Read and strip identity before replacing the APVTS state so a preset
+    // snapshot can never carry the previous session's identity.
+    currentPresetId = tree.getProperty (statePresetId, "").toString().substring (0, 1024);
+    currentPresetName = tree.getProperty (statePresetName, "No preset").toString()
+                            .substring (0, 128);
+    currentPresetCollection = tree.getProperty (statePresetCollection, "").toString()
+                                  .substring (0, 128);
+
+    if (currentPresetName.isEmpty())
+        currentPresetName = "No preset";
+
+    tree.removeProperty (statePresetId, nullptr);
+    tree.removeProperty (statePresetName, nullptr);
+    tree.removeProperty (statePresetCollection, nullptr);
+
     store.restoreState (tree.getChildWithName (playlistsNode));
     apvts.replaceState (tree);
 }
@@ -107,6 +130,10 @@ juce::ValueTree ShooterAudioProcessor::createPresetState()
     for (int i = 0; i < source.getNumProperties(); ++i)
     {
         const auto name = source.getPropertyName (i);
+
+        if (name.toString() == statePresetId || name.toString() == statePresetName || name.toString() == statePresetCollection)
+            continue;
+
         parameters.setProperty (name, source.getProperty (name), nullptr);
     }
 
@@ -126,7 +153,17 @@ juce::Result ShooterAudioProcessor::savePreset (const juce::String& collection,
     const auto result = presetLibrary.save (collection, name, createPresetState(), overwrite, &savedFile);
 
     if (result.wasOk())
+    {
+        currentPresetId = presetLibrary.idForFile (savedFile);
         currentPresetName = savedFile.getFileNameWithoutExtension();
+
+        PresetInfo info;
+
+        if (currentPresetId.isNotEmpty() && presetLibrary.find (currentPresetId, info).ok)
+            currentPresetCollection = info.collection;
+        else
+            currentPresetCollection = collection;
+    }
 
     return result;
 }
@@ -165,8 +202,117 @@ juce::Result ShooterAudioProcessor::loadPreset (const juce::File& file)
         apvts.replaceState (state);
     }
 
+    currentPresetId = presetLibrary.idForFile (file);
     currentPresetName = file.getFileNameWithoutExtension();
+    currentPresetCollection.clear();
+
+    if (currentPresetId.isNotEmpty())
+    {
+        PresetInfo info;
+
+        if (presetLibrary.find (currentPresetId, info).ok)
+            currentPresetCollection = info.collection;
+    }
+
     return juce::Result::ok();
+}
+
+void ShooterAudioProcessor::adoptPresetIdentity (const PresetResult& result)
+{
+    if (! result.ok)
+        return;
+
+    currentPresetId = result.id;
+    currentPresetName = result.name;
+    currentPresetCollection = result.collection;
+}
+
+PresetResult ShooterAudioProcessor::saveCurrentPresetAs (const juce::String& collectionId,
+                                                         const juce::String& name,
+                                                         bool overwrite)
+{
+    PresetInfo info;
+    const auto result = presetLibrary.saveAs (collectionId, name, createPresetState(),
+                                              overwrite, &info);
+
+    if (result.ok)
+        adoptPresetIdentity (result);
+
+    return result;
+}
+
+PresetResult ShooterAudioProcessor::duplicatePreset (const juce::String& id,
+                                                     const juce::String& targetCollectionId)
+{
+    PresetInfo info;
+    return presetLibrary.duplicate (id, targetCollectionId, &info);
+}
+
+PresetResult ShooterAudioProcessor::renamePreset (const juce::String& id,
+                                                  const juce::String& newName)
+{
+    const auto wasCurrent = id == currentPresetId;
+    PresetInfo info;
+    const auto result = presetLibrary.rename (id, newName, &info);
+
+    if (result.ok && wasCurrent)
+        adoptPresetIdentity (result);
+
+    return result;
+}
+
+PresetResult ShooterAudioProcessor::movePreset (const juce::String& id,
+                                                const juce::String& targetCollectionId)
+{
+    const auto wasCurrent = id == currentPresetId;
+    PresetInfo info;
+    const auto result = presetLibrary.move (id, targetCollectionId, &info);
+
+    if (result.ok && wasCurrent)
+        adoptPresetIdentity (result);
+
+    return result;
+}
+
+PresetResult ShooterAudioProcessor::updatePresetMetadata (const juce::String& id,
+                                                          const PresetMetadata& metadata)
+{
+    PresetInfo info;
+    return presetLibrary.updateMetadata (id, metadata, &info);
+}
+
+PresetResult ShooterAudioProcessor::createPresetCollection (const juce::String& name)
+{
+    PresetCollection info;
+    return presetLibrary.createCollection (name, &info);
+}
+
+PresetResult ShooterAudioProcessor::renamePresetCollection (const juce::String& collectionId,
+                                                            const juce::String& newName)
+{
+    const auto oldPrefix = collectionId + "/";
+    const auto oldCollectionName = collectionId.startsWith ("folder:")
+        ? collectionId.substring (7) : collectionId;
+    const auto wasCurrent = currentPresetId.startsWith (oldPrefix);
+
+    PresetCollection info;
+    const auto result = presetLibrary.renameCollection (collectionId, newName, &info);
+
+    if (result.ok)
+    {
+        if (wasCurrent)
+        {
+            currentPresetId = result.collectionId + "/"
+                + currentPresetId.fromFirstOccurrenceOf ("/", false, false);
+            currentPresetCollection = result.name;
+        }
+        else if (currentPresetCollection == oldCollectionName)
+        {
+            currentPresetCollection = result.name;
+        }
+    }
+
+    return result;
 }
 
 } // namespace shooter

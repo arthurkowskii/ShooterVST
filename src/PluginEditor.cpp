@@ -1188,7 +1188,9 @@ void PlaylistLane::paint (juce::Graphics& g)
 
     auto modeArea = juce::Rectangle<int> (0, 24, getWidth(), 11);
     const juce::String prefix ("mode : ");
-    const juce::String value ("Sequence");
+    // The 0.3.6 native fallback has no Random control; say so instead of
+    // displaying a selectable-looking mode that would imply both modes work.
+    const juce::String value ("Sequence (fixed)");
     const auto prefixWidth = juce::GlyphArrangement::getStringWidthInt (regular (9.0f), prefix);
     const auto valueWidth = juce::GlyphArrangement::getStringWidthInt (medium (9.0f), value);
     const auto total = prefixWidth + valueWidth;
@@ -1509,13 +1511,24 @@ juce::String formatEffectParam (const EffectParamInfo& info, float value)
         return value >= 100.0f ? juce::String (juce::roundToInt (value)) + " Hz"
                                : juce::String (value, 1) + " Hz";
 
+    if (unit == "stages")
+        return juce::String (juce::roundToInt (value)) + " st";
+
+    if (unit == "Q")
+        return juce::String (value, 2) + " Q";
+
     return juce::String (value, 1);
 }
 } // namespace
 
 int FxDeviceCard::getWidthForType (EffectType type)
 {
-    const auto numParams = juce::jmax (1, getEffectDescriptor (type).numParams);
+    return getWidthForModel (type, 0);
+}
+
+int FxDeviceCard::getWidthForModel (EffectType type, int modelVersion)
+{
+    const auto numParams = juce::jmax (1, getEffectDescriptorForModel (type, modelVersion).numParams);
     return numParams >= 5 ? wideWidth : minWidth;
 }
 
@@ -1526,6 +1539,7 @@ FxDeviceCard::FxDeviceCard (int playlistIndex, int slotIdToUse,
 {
     const auto* slot = store.getFxSlotById (playlist, slotId);
     type = slot != nullptr ? slot->type : EffectType::none;
+    modelVersion = slot != nullptr ? slot->modelVersion : 0;
 
     bypassButton.setTooltip ("Bypass or enable this effect");
     bypassButton.getProperties().set ("flat", true);
@@ -1554,7 +1568,7 @@ FxDeviceCard::FxDeviceCard (int playlistIndex, int slotIdToUse,
     removeButton.onClick = [this] { store.removeFxSlot (playlist, slotId); };
     addAndMakeVisible (removeButton);
 
-    const auto& descriptor = getEffectDescriptor (type);
+    const auto& descriptor = getEffectDescriptorForModel (type, modelVersion);
 
     for (int i = 0; i < descriptor.numParams; ++i)
     {
@@ -1624,7 +1638,7 @@ void FxDeviceCard::refresh()
 
     updating = true;
 
-    const auto& descriptor = getEffectDescriptor (type);
+    const auto& descriptor = getEffectDescriptorForModel (type, modelVersion);
 
     for (size_t i = 0; i < params.size(); ++i)
     {
@@ -1765,8 +1779,11 @@ void FxDeviceCard::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.16f));
     g.drawHorizontalLine ((int) plate.getY() + 1, plate.getX() + 9.0f, plate.getRight() - 9.0f);
 
-    const auto& descriptor = getEffectDescriptor (type);
+    const auto& descriptor = getEffectDescriptorForModel (type, modelVersion);
     juce::String name = descriptor.name;
+
+    if (type == EffectType::disperser && modelVersion == 0)
+        name += " Legacy";
 
     if (selected)
         name = "> " + name;
@@ -1797,7 +1814,7 @@ void FxDeviceCard::mouseDown (const juce::MouseEvent&)
 FxAddCard::FxAddCard (ShooterAudioProcessorEditor& ownerEditor) : owner (ownerEditor)
 {
     types = { EffectType::transientShaper, EffectType::disperser, EffectType::eq3,
-              EffectType::comp3, EffectType::saturation };
+              EffectType::comp3, EffectType::saturation, EffectType::noir };
 
     for (size_t i = 0; i < buttons.size(); ++i)
     {
@@ -1948,7 +1965,8 @@ void FxChainStrip::syncCards()
         if (! drop)
         {
             const auto* slot = store.getFxSlotById (activePlaylist, card.getSlotId());
-            drop = slot == nullptr || slot->type != card.getType();
+            drop = slot == nullptr || slot->type != card.getType()
+                   || slot->modelVersion != card.getModelVersion();
         }
 
         if (! drop)
@@ -1969,7 +1987,7 @@ void FxChainStrip::syncCards()
             continue;
 
         auto card = std::make_unique<FxDeviceCard> (activePlaylist, slot->id, owner);
-        card->setSize (FxDeviceCard::getWidthForType (slot->type), 160);
+        card->setSize (FxDeviceCard::getWidthForModel (slot->type, slot->modelVersion), 160);
         cardsContent.addAndMakeVisible (*card);
         cards.push_back (std::move (card));
     }
@@ -2015,7 +2033,7 @@ void FxChainStrip::layoutCards()
     int total = edge;
 
     for (const auto& card : cards)
-        total += FxDeviceCard::getWidthForType (card->getType()) + gap;
+        total += FxDeviceCard::getWidthForModel (card->getType(), card->getModelVersion()) + gap;
 
     total += FxAddCard::preferredWidth + edge;
 
@@ -2029,7 +2047,7 @@ void FxChainStrip::layoutCards()
 
     for (auto& card : cards)
     {
-        const auto width = FxDeviceCard::getWidthForType (card->getType());
+        const auto width = FxDeviceCard::getWidthForModel (card->getType(), card->getModelVersion());
         card->setBounds (x, 0, width, contentHeight);
         x += width + gap;
     }
